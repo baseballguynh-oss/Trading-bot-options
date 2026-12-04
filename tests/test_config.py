@@ -1,0 +1,47 @@
+import pytest
+from pydantic import ValidationError
+
+from valbot.config import load_settings
+
+
+def test_defaults_load():
+    s = load_settings(env={})
+    assert s.risk.max_trade_pct == 0.02
+    assert s.risk.max_positions == 8
+    assert s.consensus.min_margin_of_safety == 0.25
+    assert s.exits.roll_dte == 21
+    assert s.trading.mode == "paper"
+
+
+def test_secrets_from_env():
+    s = load_settings(
+        env={
+            "ALPACA_API_KEY": "k",
+            "ALPACA_SECRET_KEY": "s",
+            "ALPACA_PAPER": "false",
+            "SEC_CONTACT_EMAIL": "a@b.c",
+        }
+    )
+    assert s.secrets.alpaca_key == "k"
+    assert s.secrets.alpaca_secret == "s"
+    assert s.secrets.alpaca_paper is False
+    assert s.secrets.sec_email == "a@b.c"
+
+
+def test_paper_defaults_true_when_unset():
+    assert load_settings(env={}).secrets.alpaca_paper is True
+
+
+def test_invalid_mode_rejected(tmp_path):
+    p = tmp_path / "o.yaml"
+    p.write_text("trading: {mode: yolo}\n")
+    with pytest.raises(ValidationError):
+        load_settings(p, env={})
+
+
+def test_yaml_deep_merged_over_defaults(tmp_path):
+    p = tmp_path / "o.yaml"
+    p.write_text("risk: {max_positions: 3}\n")
+    s = load_settings(p, env={})
+    assert s.risk.max_positions == 3
+    assert s.risk.max_trade_pct == 0.02

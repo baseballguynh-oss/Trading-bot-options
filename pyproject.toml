@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "valbot"
+version = "0.1.0"
+description = "Valuation-driven options trading bot"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "pandas",
+    "scipy",
+    "requests",
+    "pydantic>=2",
+    "PyYAML",
+    "python-dotenv",
+    "yfinance",
+    "alpaca-py",
+    "APScheduler>=3,<4",
+    "matplotlib",
+    "lxml",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+valbot = "valbot.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["valbot*"]
+
+[tool.pytest.ini_options]
+addopts = "-m 'not network'"
+markers = ["network: tests that hit live network services (skipped by default)"]
+testpaths = ["tests"]
