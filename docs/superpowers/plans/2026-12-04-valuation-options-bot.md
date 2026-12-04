@@ -56,7 +56,7 @@ valbot/options/strike.py                        Task 13
 valbot/options/filters.py                       Task 14
 valbot/risk.py                                  Task 15
 valbot/exits.py                                 Task 16
-valbot/store.py, valbot/schema.sql              Task 17
+valbot/orders.py, store.py, schema.sql              Task 17
 valbot/broker/{base,sim_broker}.py              Task 18
 valbot/data/base.py, valbot/strategy.py         Task 19
 valbot/data/{edgar,sic_map,snapshot_builder}.py Task 20
@@ -403,7 +403,7 @@ Rules:
 
 - [ ] **Step 1: Failing tests:**
   - `test_occ_symbol`: AAPL, 2025-01-17, 150 → `"AAPL250117C00150000"`; strike 72.5 → `...C00072500`.
-  - `test_third_fridays`: as_of 2026-12-04 → first expiry 2026-12-18, includes 2027-01-15, 2028-01-21, 2029-01-19. Excludes 2029-01-19 if it is past +913 days — compute: 2026-12-04 + 913 = 2029-06-05, so it is included.
+  - `test_third_fridays`: as_of 2026-12-04 → first expiry 2026-12-18; includes 2027-01-15, 2028-01-21 and 2029-01-19 (all ≤ 2026-12-04 + 913 days = 2029-06-05); nothing later than 2029-06-05.
   - `test_synthetic_chain_prices`: spot 100, iv 0.2, r 0.05 → the quote at K = 100 for the expiry nearest 1 year has mid within 1% of bs_call for its exact T; spread == max(0.05, 0.05·mid).
   - `test_strike_grid`: spot 40 → steps of 2.5; first strike ≥ 20.
 - [ ] **Step 2–4:** Run (FAIL) → implement → run (PASS).
@@ -571,7 +571,7 @@ Order (§10):
 
 ### Task 17: SQLite store
 
-**Files:** Create `valbot/schema.sql`, `valbot/store.py`; Test `tests/test_store.py`
+**Files:** Create `valbot/orders.py`, `valbot/schema.sql`, `valbot/store.py`; Test `tests/test_store.py`
 
 **Interfaces:** Produces `Store(path: Path | ":memory:")`, which creates the schema on open, with methods:
 
@@ -586,7 +586,9 @@ Order (§10):
 - `save_iv(ticker, as_of, atm_iv)`; `iv_history(ticker, end, n=252) -> list[float]`.
 - `save_equity(as_of, equity, open_equity)`; `equity_curve() -> pd.Series`; `closed_trades() -> pd.DataFrame`.
 
-Tables: `runs, valuations, consensus, decisions, intents, fills, positions, iv_history, daily_equity` (§13), each with an `as_of TEXT` ISO date. `OrderIntent` is defined in Task 18 and imported.
+Tables: `runs, valuations, consensus, decisions, intents, fills, positions, iv_history, daily_equity` (§13), each with an `as_of TEXT` ISO date. 
+
+`valbot/orders.py` (this task) defines `@dataclass OrderIntent(as_of: date, ticker: str, side: Literal["buy","sell"], contract: OptionContract, qty: int, limit_price: float, reason: str, kind: Literal["entry","exit","roll_out","roll_in"], position_id: int|None = None, id: int|None = None)` and `@dataclass Fill(intent_id, filled_qty: int, price: float)`.
 
 - [ ] **Step 1: Failing tests:**
   - `test_roundtrip_position`: open → open_positions has 1 → close → closed_trades has 1 row with return computed.
@@ -603,10 +605,9 @@ Tables: `runs, valuations, consensus, decisions, intents, fills, positions, iv_h
 **Files:** Create `valbot/broker/__init__.py`, `valbot/broker/base.py`, `valbot/broker/sim_broker.py`; Test `tests/broker/test_sim_broker.py`
 
 **Interfaces:** Produces:
-- `@dataclass OrderIntent(as_of: date, ticker: str, side: Literal["buy","sell"], contract: OptionContract, qty: int, limit_price: float, reason: str, kind: Literal["entry","exit","roll_out","roll_in"], position_id: int|None = None, id: int|None = None)`.
-- `@dataclass Fill(intent_id, filled_qty: int, price: float)`.
+- Consumes `OrderIntent` and `Fill` from `valbot/orders.py` (Task 17).
 - `class Broker(Protocol)`: `account() -> Account(equity, cash)`, `submit(intent) -> str` (order id), `poll_fills() -> list[Fill]`, `cancel_open() -> None`.
-- `limit_price(quote, side, cfg) -> float`: buy = mid + 0.25·(ask − bid)/2·2 (i.e. mid + 25% of the spread); sell = mid − 25% of the spread.
+- `limit_price(quote, side, cfg) -> float`: buy = mid + 0.25·(ask − bid); sell = mid − 0.25·(ask − bid).
 - `SimBroker(quote_fn: Callable[[OptionContract], OptionQuote|None], fee_per_contract: float, starting_cash: float, fill_ratio_fn=None)`:
   - buys fill if limit ≥ quote.mid; sells fill if limit ≤ quote.mid;
   - fills at the limit price; cash is adjusted by price·100·qty ± fees;
