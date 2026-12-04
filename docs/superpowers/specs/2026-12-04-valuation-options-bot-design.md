@@ -1,7 +1,7 @@
 # Valuation-Driven Call Options Bot — Design
 
 Date: 2026-12-04
-Status: draft for approval
+Status: ready for user approval
 
 ## 1. Intent
 
@@ -26,7 +26,7 @@ human-readable reason.
 - Consensus price, model spread, confidence score per stock.
 - Automatic expiry and strike selection by expected value, with written reasons.
 - Hard risk limits, kill switch, paper by default.
-- Point-in-time backtest (2010–present) with per-model attribution.
+- Point-in-time fundamentals backtest (2010–present) with per-model attribution.
 - Daily summary of new trades, open positions and reasoning.
 - Unit tests for every valuation model against hand-worked examples.
 
@@ -37,8 +37,9 @@ human-readable reason.
 - Paid data feeds.
 
 **Anti-goals (failure even if it "works")**
-- A backtest that sees data before it was public (look-ahead) or only today's
-  index members (survivorship) and therefore flatters results.
+- A backtest that sees data before it was public (look-ahead) and therefore
+  flatters results. (Survivorship bias is knowingly accepted, see §3; it must
+  be stated in every backtest report, never hidden.)
 - Any trade, roll or exit without a stored reason.
 - Any path to live orders without the config flag *and* the typed confirmation.
 - API keys in code or in git.
@@ -48,7 +49,8 @@ human-readable reason.
 
 | Topic | Decision |
 |---|---|
-| Universe | S&P 500 (historical membership in backtest) |
+| Universe | Today's S&P 500 members, live **and** in backtest (no historical membership). The user accepted that this survivorship bias makes backtest results optimistic. |
+| Backtest gate | A minimum out-of-sample backtest result is required before the bot will paper trade (§12.2) |
 | Account | $100,000 Alpaca paper account |
 | Live data | yfinance (prices, fundamentals, earnings dates, analyst targets) + Alpaca (option chains, orders) — $0/month |
 | Backtest fundamentals | SEC EDGAR XBRL (free, filing-dated, ~2009+) |
@@ -81,7 +83,7 @@ valbot/
     yfinance_live.py   # LiveProvider
     edgar.py           # EDGAR companyfacts download, XBRL tag mapping, filing dates
     historical.py      # HistoricalProvider: point-in-time view "as of date D"
-    universe.py        # S&P 500 current + historical membership (Wikipedia changes table)
+    universe.py        # current S&P 500 members (Wikipedia list), REITs removed
     rates.py           # 10y Treasury (^TNX), AAA corporate yield (FRED CSV, no key)
     cache.py           # on-disk cache (parquet) for downloads
   valuation/
@@ -158,16 +160,17 @@ doesn't have.
   the same `CompanySnapshot` fields the live path produces. TTM values built
   from 10-Q/10-K. Requests carry `User-Agent: <app> <SEC_CONTACT_EMAIL>` and
   stay under 10 req/s.
-- **Universe:** S&P 500 membership rebuilt per date from Wikipedia's current
-  constituents + "selected changes" table.
+- **Universe:** today's S&P 500 members for every backtest date (user
+  decision). A stock is included from the first date it has both price
+  history and enough EDGAR data. Every report carries a fixed note: "Universe =
+  today's index members; companies that failed or left the index are absent,
+  so results are optimistic."
 - **Sectors and industries (builder-check call):** derived from each company's
   EDGAR SIC code through one SIC → sector/industry mapping table in the repo,
   used live and in the backtest alike. This drives the `financial` profile,
   the REIT exclusion, peer groups, sector caps, volatility medians and κ
   buckets. yfinance's sector is shown in reports only.
-- **Prices:** yfinance history. *Known limitation:* yfinance lacks many
-  delisted tickers; those members are skipped and the report shows universe
-  coverage % per year.
+- **Prices:** yfinance history for current members.
 - **Options:** synthetic chains (see §8.6). From 2024 onward, synthetic prices
   are compared against Alpaca historical option bars and the error is reported.
 - **Earnings dates:** derived from EDGAR 10-Q/10-K filing dates (filing date ≈
@@ -381,7 +384,8 @@ orders cancel at day end and are re-evaluated next day.
 
 - Period: 2010-01-01 to latest available; daily steps; scans on each trading
   day after close, fills at next day's open-derived option price.
-- Point-in-time: fundamentals only after filing; universe as of date; rates as of date.
+- Point-in-time: fundamentals only after filing; rates as of date. The
+  universe is fixed to today's members (§6).
 - **Synthetic options:** strikes on standard grids ($1/$2.5/$5 by price),
   monthly third-Friday expirations + January LEAPS up to ~2.5 years out;
   IV = 30-day realized vol × IV multiplier (default 1.1); spread = max($0.05,
@@ -397,7 +401,8 @@ orders cancel at day end and are re-evaluated next day.
   times (actual vs. estimated); per-exit-reason breakdown; rolls and their
   outcomes; per-model standalone accuracy (how often a model's "≥ 25% cheap"
   signal saw price reach that model's value within 18 months, and median
-  time) vs. consensus; universe coverage; IV-multiplier sensitivity.
+  time) vs. consensus; the survivorship note; IV-multiplier sensitivity;
+  pass/fail against the trading gate (§12.2).
 - **calibration.json:** model weight multipliers, κ per bucket, recommended
   DTE multiplier; versioned with backtest date range and git commit.
 
@@ -419,6 +424,21 @@ orders cancel at day end and are re-evaluated next day.
   over the full period is written for live use.
 - **DTE multiplier:** chosen from {1.5, 1.75, 2.0} by out-of-sample average
   return.
+
+### 12.2 Backtest gate before paper trading (user decision; bar values are builder-check calls)
+- `calibration.json` records the out-of-sample (2019–present) results and a
+  `gate_passed` flag. The bar (configurable) is:
+  - at least 30 trades
+  - average return per trade > 0
+  - max drawdown < 35%
+- `valbot trade` / `valbot run` refuse to place orders if
+  `calibration.json` is missing, malformed, or has `gate_passed: false`.
+  They print the reason.
+- `--force` overrides the gate **in paper mode only**. The override is
+  stored in `runs` and shown in every daily summary. Live mode can never be
+  forced past the gate.
+- Scanning and the daily summary still work without a passing gate, so the
+  user can watch what the bot *would* do.
 
 ## 13. Storage and reporting
 
