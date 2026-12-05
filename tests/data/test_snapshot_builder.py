@@ -333,3 +333,33 @@ def test_snapshot_eps_split_adjusted_end_to_end():
 def test_tags_primary_entries():
     assert TAGS["revenue"][0] == "Revenues"
     assert TAGS["shares"][1] == "dei:EntityCommonStockSharesOutstanding"
+
+
+# ---- split basis (R12) ----
+
+def test_split_basis_default_is_as_of():
+    t = table({"EarningsPerShareDiluted": [annual_row(2015, 4.0, filed="2016-02-20")]})
+    sp = pd.Series([4.0], index=[pd.Timestamp("2017-06-01")])   # split after as_of
+    assert t.annual("eps", date(2017, 1, 1), splits=sp) == [4.0]
+
+
+def test_split_basis_applies_splits_after_as_of():
+    t = table({"EarningsPerShareDiluted": [annual_row(2015, 4.0, filed="2016-02-20")],
+               "WeightedAverageNumberOfDilutedSharesOutstanding": [annual_row(2015, 100.0, filed="2016-02-20")]})
+    sp = pd.Series([4.0], index=[pd.Timestamp("2017-06-01")])
+    assert t.annual("eps", date(2017, 1, 1), splits=sp, split_basis=date.max) == [1.0]
+    assert t.ttm("eps", date(2017, 1, 1), splits=sp, split_basis=date.max) == 1.0
+    assert t.shares_outstanding(date(2017, 1, 1), splits=sp, split_basis=date.max) == 400.0
+    # a split before the fact was filed is already in the reported figure
+    early = pd.Series([4.0], index=[pd.Timestamp("2016-01-01")])
+    assert t.annual("eps", date(2017, 1, 1), splits=early, split_basis=date.max) == [4.0]
+
+
+def test_build_snapshot_split_basis():
+    sp = pd.Series([4.0], index=[pd.Timestamp("2022-06-01")])
+    base = build()
+    today = build(splits=sp, split_basis=date.max)
+    assert today.eps[-1] == pytest.approx(base.eps[-1] / 4)
+    assert today.ttm_eps == pytest.approx(base.ttm_eps / 4)
+    assert today.shares == pytest.approx(base.shares * 4)
+    assert build(splits=sp) == base   # default basis = as_of: later split ignored

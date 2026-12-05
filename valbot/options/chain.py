@@ -12,6 +12,9 @@ from valbot.options.pricing import bs_call, bs_delta
 _HORIZON_DAYS = 913
 _MONTHLY_COUNT = 6
 _JANUARY_YEARS = 3
+_MIN_BID = 0.01
+_SYNTHETIC_OPEN_INTEREST = 1000
+_SYNTHETIC_VOLUME = 100
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,35 @@ def strike_step(spot: float) -> float:
     return 5.0
 
 
+def _quote_from_mid(contract: OptionContract, mid: float, delta: float, iv: float,
+                    cfg_backtest) -> OptionQuote:
+    """Synthetic bid/ask around a model mid: spread = max(spread_min, spread_pct * mid)."""
+    spread = max(cfg_backtest.spread_min, cfg_backtest.spread_pct * mid)
+    return OptionQuote(
+        contract=contract,
+        bid=max(mid - spread / 2, _MIN_BID),
+        ask=mid + spread / 2,
+        iv=iv,
+        delta=delta,
+        open_interest=_SYNTHETIC_OPEN_INTEREST,
+        volume=_SYNTHETIC_VOLUME,
+    )
+
+
+def synthetic_quote(
+    contract: OptionContract, as_of: date, spot: float, iv: float, r: float, cfg_backtest
+) -> OptionQuote | None:
+    """Black-Scholes quote for one contract, priced exactly like a synthetic chain entry.
+    None on or after expiry."""
+    days = (contract.expiry - as_of).days
+    if days <= 0:
+        return None
+    T = days / 365
+    mid = float(bs_call(spot, contract.strike, T, r, iv))
+    delta = float(bs_delta(spot, contract.strike, T, r, iv))
+    return _quote_from_mid(contract, mid, delta, iv, cfg_backtest)
+
+
 def build_synthetic_chain(
     underlying: str, as_of: date, spot: float, iv: float, r: float, cfg_backtest
 ) -> OptionChain:
@@ -116,16 +148,6 @@ def build_synthetic_chain(
         mids = np.asarray(bs_call(spot, strikes, T, r, iv))
         deltas = np.asarray(bs_delta(spot, strikes, T, r, iv))
         for k, mid, dl in zip(strikes, mids, deltas):
-            spread = max(cfg_backtest.spread_min, cfg_backtest.spread_pct * float(mid))
-            quotes.append(
-                OptionQuote(
-                    contract=OptionContract(underlying, exp, float(k)),
-                    bid=max(float(mid) - spread / 2, 0.01),
-                    ask=float(mid) + spread / 2,
-                    iv=iv,
-                    delta=float(dl),
-                    open_interest=1000,
-                    volume=100,
-                )
-            )
+            quotes.append(_quote_from_mid(OptionContract(underlying, exp, float(k)),
+                                          float(mid), float(dl), iv, cfg_backtest))
     return OptionChain(underlying, as_of, spot, quotes)

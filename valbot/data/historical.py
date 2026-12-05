@@ -19,9 +19,9 @@ from valbot.data import prices as prices_mod
 from valbot.data.edgar import EdgarClient
 from valbot.data.rates import RateHistory, value_asof
 from valbot.data.sic_map import is_reit
-from valbot.data.snapshot_builder import FactTable, build_snapshot
-from valbot.options.chain import OptionChain, OptionContract, OptionQuote, build_synthetic_chain
-from valbot.options.pricing import bs_call, bs_delta
+from valbot.data.snapshot_builder import SPLIT_BASIS_TODAY, FactTable, build_snapshot
+from valbot.options.chain import (OptionChain, OptionContract, OptionQuote, build_synthetic_chain,
+                                  synthetic_quote)
 from valbot.valuation.inputs import CompanySnapshot
 from valbot.valuation.wacc import regress_beta
 
@@ -31,11 +31,7 @@ BENCHMARK = "SPY"
 BETA_MONTHS = 60
 RV_WINDOW = 30
 TRADING_DAYS = 252
-DAYS_PER_YEAR = 365          # calendar-day option time
 EARNINGS_FORMS = ("10-Q", "10-K")
-SYNTHETIC_OPEN_INTEREST = 1000
-SYNTHETIC_VOLUME = 100
-MIN_BID = 0.01
 
 
 def _normalize(df: pd.DataFrame) -> pd.DataFrame:
@@ -150,16 +146,9 @@ class HistoricalProvider:
 
     def _price_quote(self, contract: OptionContract, as_of: date, spot: float | None,
                      iv: float | None, r: float) -> OptionQuote | None:
-        days = (contract.expiry - as_of).days
-        if spot is None or iv is None or days <= 0:
+        if spot is None or iv is None:
             return None
-        bt = self.settings.backtest
-        T = days / DAYS_PER_YEAR
-        mid = float(bs_call(spot, contract.strike, T, r, iv))
-        spread = max(bt.spread_min, bt.spread_pct * mid)
-        return OptionQuote(contract, bid=max(mid - spread / 2, MIN_BID), ask=mid + spread / 2,
-                           iv=iv, delta=float(bs_delta(spot, contract.strike, T, r, iv)),
-                           open_interest=SYNTHETIC_OPEN_INTEREST, volume=SYNTHETIC_VOLUME)
+        return synthetic_quote(contract, as_of, spot, iv, r, self.settings.backtest)
 
     # ---- DataProvider ----
 
@@ -182,9 +171,13 @@ class HistoricalProvider:
             return None
         # extras stay empty: live-only figures (current shares, forward EPS, analyst
         # target) would leak the future into the backtest.
+        # Split basis (ruling R12): yfinance prices are back-adjusted for every split up
+        # to today, so EDGAR per-share facts and share counts go on today's basis too.
+        # Split dates are public calendar facts; this keeps P/E and market cap unchanged.
         return build_snapshot(ticker, as_of, facts, self._sic(ticker), price,
                               self._beta(ticker, as_of), self.risk_free(as_of), self._aaa(as_of),
-                              self._ticker_splits(ticker), extras={})
+                              self._ticker_splits(ticker), extras={},
+                              split_basis=SPLIT_BASIS_TODAY)
 
     def spot(self, ticker: str, as_of: date) -> float | None:
         return self._price_on(ticker, as_of, "close")

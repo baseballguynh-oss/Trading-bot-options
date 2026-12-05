@@ -312,3 +312,53 @@ def test_live_wikipedia_and_fred(tmp_path):
     assert "BRK-B" in set(df.ticker)
     aaa = rates_mod.aaa_yield(date(2020, 1, 1), date(2020, 12, 31), fallback=-1.0)
     assert (aaa > 0).all() and (aaa < 0.2).all()
+
+
+# ---- split basis (R12) and price adjustment (I1) ----
+
+def test_split_after_as_of_leaves_valuation_unchanged():
+    """yfinance back-adjusts pre-split prices; EDGAR per-share facts must be put on the
+    same (today's) basis, so P/E and market cap do not move."""
+    idx = _index()
+    spy, acme = market_pair(idx)
+    split_day = pd.Timestamp("2021-10-01")
+    adjusted = acme.copy()
+    adjusted.loc[adjusted.index < split_day] /= 4.0
+    plain = make_provider(prices={"SPY": spy, "ACME": acme}).snapshot("ACME", AS_OF)
+    p = HistoricalProvider(
+        load_settings(env={}), FakeEdgar(), {"SPY": spy, "ACME": adjusted}, flat_rates(),
+        universe_df(), {"ACME": 3571}, iv_multiplier=1.1,
+        splits=lambda t: pd.Series([4.0], index=[split_day]))
+    split = p.snapshot("ACME", AS_OF)
+    assert split.price == pytest.approx(plain.price / 4)
+    assert split.price / split.eps[-1] == pytest.approx(plain.price / plain.eps[-1])
+    assert split.price / split.ttm_eps == pytest.approx(plain.price / plain.ttm_eps)
+    assert split.market_cap == pytest.approx(plain.market_cap)
+    assert split.beta == pytest.approx(plain.beta)
+
+
+def test_load_history_is_split_adjusted_not_dividend_adjusted(tmp_path, monkeypatch):
+    import yfinance
+
+    from valbot.data import prices as prices_mod
+    seen = {}
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            seen["symbol"] = symbol
+
+        def history(self, start, end, auto_adjust):
+            seen["auto_adjust"] = auto_adjust
+            idx = pd.DatetimeIndex(["2020-01-02", "2020-01-03"]).tz_localize("America/New_York")
+            return pd.DataFrame({"Open": [10.0, 11.0], "High": [12.0, 12.0], "Low": [9.0, 9.0],
+                                 "Close": [11.0, 11.5], "Adj Close": [10.5, 11.0],
+                                 "Volume": [1, 1]}, index=idx)
+
+    monkeypatch.setattr(yfinance, "Ticker", FakeTicker)
+    out = prices_mod.load_history(["ACME"], date(2020, 1, 1), date(2020, 1, 3), tmp_path)
+    df = out["ACME"]
+    assert seen["auto_adjust"] is False
+    assert list(df.columns) == ["open", "close"]
+    assert df["close"].tolist() == [11.0, 11.5]        # Close, not Adj Close
+    assert df["open"].tolist() == [10.0, 11.0]
+    assert df.index.tz is None and df.index[0] == pd.Timestamp("2020-01-02")

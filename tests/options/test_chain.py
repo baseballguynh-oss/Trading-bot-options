@@ -6,6 +6,7 @@ from valbot.options.chain import (
     build_synthetic_chain,
     strike_step,
     synthetic_expiries,
+    synthetic_quote,
 )
 from valbot.options.pricing import bs_call
 
@@ -46,3 +47,17 @@ def test_strike_grid():
     strikes = sorted({q.contract.strike for q in chain.quotes})
     assert strikes[0] == 20.0 and strikes[-1] == 60.0
     assert all(abs(b - a - 2.5) < 1e-9 for a, b in zip(strikes, strikes[1:]))
+
+
+def test_synthetic_quote_matches_chain_entry():
+    bt = load_settings(env={}).backtest
+    as_of = date(2026, 12, 4)
+    chain = build_synthetic_chain("AAPL", as_of, 100.0, 0.2, 0.05, bt)
+    for q in chain.quotes[::7]:
+        assert synthetic_quote(q.contract, as_of, 100.0, 0.2, 0.05, bt) == q
+
+
+def test_synthetic_quote_none_at_or_after_expiry():
+    bt = load_settings(env={}).backtest
+    c = OptionContract("AAPL", date(2026, 12, 4), 100.0)
+    assert synthetic_quote(c, date(2026, 12, 4), 100.0, 0.2, 0.05, bt) is None

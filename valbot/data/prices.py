@@ -1,4 +1,11 @@
-"""Daily price history (split/dividend-adjusted open and close) and split events from yfinance."""
+"""Daily price history (open, close) and split events from yfinance.
+
+Prices are split-adjusted but NOT dividend-adjusted: `auto_adjust=False` and the raw
+Open/Close columns (yfinance's Open/Close are back-adjusted for splits only; "Adj Close"
+also folds in dividends and is ignored). Spot is then the price actually traded (on
+today's split basis): dividend back-adjustment would understate past prices against
+option payoffs and per-share EDGAR facts. Because the basis is today's, the
+HistoricalProvider builds snapshots with split basis = today (ruling R12)."""
 from __future__ import annotations
 
 import logging
@@ -24,7 +31,12 @@ def _naive_index(idx) -> pd.DatetimeIndex:
 def _download(ticker: str, start: date, end: date) -> pd.DataFrame:
     import yfinance as yf
 
-    hist = yf.Ticker(ticker).history(start=start, end=end + timedelta(days=1), auto_adjust=True)
+    hist = yf.Ticker(ticker).history(start=start, end=end + timedelta(days=1), auto_adjust=False)
+    return _frame_from_history(hist)
+
+
+def _frame_from_history(hist: pd.DataFrame) -> pd.DataFrame:
+    """[open, close] from a yfinance history frame (split-adjusted Open/Close only)."""
     df = hist[["Open", "Close"]].rename(columns={"Open": "open", "Close": "close"}).dropna()
     df.index = _naive_index(df.index)
     return df
