@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import sys
+import time
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -62,6 +64,7 @@ BACKTEST_SUBDIR = "backtest"
 TRAIN_WINDOW_MIN_HORIZONS = 3
 
 prompt = input  # the live-confirmation reader (replaced in tests)
+sleep = time.sleep  # waits between order polls (replaced in tests)
 
 
 class CliError(Exception):
@@ -180,12 +183,18 @@ def _trade(settings: Settings, store: Store, broker: AlpacaBroker, force: bool,
                     reason, as_of=as_of)
     _save_equity(store, as_of, broker.account())
     provider = make_live_provider(settings, store, broker)
+    # fills since the scan first, so a sell never targets a position already sold
+    apply_fills(broker.poll_fills(), store, as_of, {}, provider)
     pending = len(store.pending_intents(prev))
     fills = execute(as_of, provider, broker, store, settings, allow_orders=allowed,
-                    quote_fn=provider.open_quote, kill=kill, intents_from=prev)
+                    quote_fn=provider.open_quote, kill=kill, intents_from=prev,
+                    open_intent_ids=broker.open_intent_ids())
     if kill:
         print(f"{KILL_REASON}: all new orders blocked (valbot unkill to resume)")
     print(f"{pending} pending intent(s) from {prev} processed; {len(fills)} fill(s) recorded")
+    if not pending and store.pending_intents(as_of):
+        print(f"note: the pending intents are dated today ({as_of}); `trade` executes the "
+              f"previous trading day's ({prev}) intents, so these run on the next session")
     return EXIT_OK if allowed else EXIT_BLOCKED
 
 
@@ -410,12 +419,18 @@ def cmd_kill(args, settings: Settings) -> int:
         if not args.flatten:
             return EXIT_OK
         provider = make_live_provider(settings, store, broker)
-        apply_fills(broker.poll_fills(), store, as_of, {}, provider)  # fills that beat the cancel
+        working = _await_cancels(settings, store, broker, provider, as_of)
         run_id = store.start_run(settings.trading.mode, "kill", False, "kill --flatten",
                                  as_of=as_of)
         sells = manage_positions(as_of, provider, store, settings, Calibration.default(),
                                  _rng(as_of), broker.account(), valuations={}, flatten=True,
                                  run_id=run_id, kill=True)
+        for it in sells:  # a reused same-day intent that is no longer working: re-arm it
+            pos = store.get_position(it.position_id)
+            if (it.id not in working and store.intent_status(it.id) != "pending"
+                    and pos is not None):
+                store.set_intent_qty(it.id, pos.qty)
+                store.mark_intent(it.id, "pending")
         keep = {it.id for it in sells}
         for it in store.all_pending_intents():  # no second sell for the same position
             if it.id not in keep:
@@ -424,13 +439,35 @@ def cmd_kill(args, settings: Settings) -> int:
                                     f"{KILL_REASON}: superseded by kill --flatten",
                                     {"intent_id": it.id, "kind": it.kind, "side": it.side})
         fills = execute(as_of, provider, broker, store, settings, allow_orders=True,
-                        kill=True, flatten=True)
+                        kill=True, flatten=True, open_intent_ids=working)
+        for wid in sorted(working):
+            w = store.get_intent(wid)
+            if w is not None:
+                print(f"order still working after {settings.trading.cancel_wait_seconds:g}s "
+                      f"(cancel pending): {w.side} {w.contract.symbol} (intent {wid}); "
+                      "its position was skipped. Re-run `valbot kill --flatten` shortly.")
         held = len(store.open_positions())
         print(f"flatten: {len(sells)} sell intent(s) for open positions; {len(fills)} fill(s) "
               f"so far; {held} position(s) still open (check `valbot status`)")
         return EXIT_OK
     finally:
         store.close()
+
+
+def _await_cancels(settings: Settings, store: Store, broker: AlpacaBroker, provider,
+                   as_of: date) -> set[int]:
+    """After cancel_open: poll (bounded by trading.cancel_wait_seconds) until none of
+    the bot's orders is still working, recording any fills seen meanwhile. Returns the
+    intent ids still working at the end."""
+    t = settings.trading
+    polls = max(1, math.ceil(t.cancel_wait_seconds / t.cancel_poll_seconds))
+    for i in range(polls + 1):
+        apply_fills(broker.poll_fills(), store, as_of, {}, provider)
+        working = broker.open_intent_ids()
+        if not working or i == polls:
+            return working
+        sleep(t.cancel_poll_seconds)
+    return working
 
 
 def cmd_unkill(args, settings: Settings) -> int:

@@ -115,13 +115,18 @@ class AlpacaBroker:
             self._reported[iid] = (qty, avg)
         return fills
 
-    def cancel_open(self) -> None:
-        """Cancels the bot's open orders only; other orders on the account are left alone."""
+    def _open_bot_orders(self) -> list:
         orders = self.client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN,
                                                          limit=ORDERS_PAGE_LIMIT))
-        for o in orders:
-            if intent_id_from(o.client_order_id) is None:
-                continue
+        return [o for o in orders if intent_id_from(o.client_order_id) is not None]
+
+    def open_intent_ids(self) -> set[int]:
+        """Intent ids of the bot's orders still working at Alpaca."""
+        return {intent_id_from(o.client_order_id) for o in self._open_bot_orders()}
+
+    def cancel_open(self) -> None:
+        """Cancels the bot's open orders only; other orders on the account are left alone."""
+        for o in self._open_bot_orders():
             try:
                 self.client.cancel_order_by_id(o.id)
             except Exception as exc:  # e.g. filled meanwhile; keep cancelling the rest

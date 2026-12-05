@@ -87,7 +87,7 @@ confirmation refused, or `--force` in live mode).
 | Command | What it does |
 |---|---|
 | `valbot scan` | Refreshes EDGAR data for companies with new filings, records the day's fills, values the universe, decides exits/rolls/entries, and saves them as pending intents. Writes `reports/daily/YYYY-MM-DD.md` and prints it. **Never places orders.** |
-| `valbot trade [--force]` | Executes the pending intents of the **previous trading day** (Alpaca calendar), sells first, as DAY limit orders priced from live quotes. Blocked unless the backtest gate passed. `--force` overrides a failed or missing gate **in paper mode only**; the override is stored in `runs` and shown in every daily summary. Intents older than the previous trading day are never executed, so a stale backlog can't trade at old prices. Does nothing on a market holiday. |
+| `valbot trade [--force]` | Executes the pending intents of the **previous trading day** (Alpaca calendar), sells first, as DAY limit orders priced from live quotes. Blocked unless the backtest gate passed. `--force` overrides a failed or missing gate **in paper mode only**; the override is stored in `runs` and shown in every daily summary. Intents older than the previous trading day are never executed, so a stale backlog can't trade at old prices. Fills are recorded first. A sell for a position that is already closed is dropped, and a sell is never larger than the open quantity minus the bot's other working sells. Does nothing on a market holiday. |
 | `valbot run [--force]` | Scheduler (America/New_York, Mon-Fri, trading days only per the Alpaca calendar): 07:00 refresh data; 09:45 execute (as `trade`, gate re-checked every day); 16:30 cancel the bot's unfilled orders, record fills, scan, and write the daily summary. |
 | `valbot backtest [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--skip-sensitivity]` | Walk-forward backtest and calibration. Writes `calibration.json` and the report (Markdown + PNG). `--end` defaults to today. Prints a warning when the train window is shorter than 3x the 548-day horizon. The IV-multiplier sensitivity (re-runs of the test window at 0.9 and 1.3) adds about 50% to the runtime; `--skip-sensitivity` leaves it out of the report. |
 | `valbot report [--date YYYY-MM-DD]` | Writes and prints the daily summary for a date (default today) from the local database. |
@@ -142,11 +142,14 @@ average return per trade above 0, and max drawdown under 35%.
 - `valbot kill` creates `data/KILL`. While it exists, **all new orders are
   blocked**: entries, rolls and the exits from the daily scan. Scans still run and
   record what they would do. The command also cancels the bot's open orders.
-- `valbot kill --flatten` also closes every position. It records fills that arrived
-  before the cancel, supersedes all pending intents (so nothing is sold twice), and
-  submits one sell limit order per open position at the live quote. It only sells.
-  Positions without a quote are left open and reported. Run it during market hours,
-  then check `valbot status`.
+- `valbot kill --flatten` also closes every position. After cancelling, it waits up
+  to `trading.cancel_wait_seconds` (default 10 s) for the cancels to settle, and
+  records any fills that arrive meanwhile. It supersedes all other pending intents,
+  then submits one sell limit order per open position at the live quote. It only
+  sells. A position whose old order is still working after the wait is skipped and
+  reported; run the command again shortly. Positions without a quote are left open.
+  Running it again the same day re-submits sells that failed. Run it during market
+  hours, then check `valbot status`.
 - The kill switch never checks the backtest gate: closing risk is always possible. It
   goes through the same Alpaca connection as every other order, so live mode still
   asks for the confirmation phrase. The `KILL` file is created before Alpaca is

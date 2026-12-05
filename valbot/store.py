@@ -164,6 +164,14 @@ class Store:
         row = self.conn.execute("SELECT * FROM intents WHERE id=?", (intent_id,)).fetchone()
         return None if row is None else self._intent(row)
 
+    def intent_status(self, intent_id: int) -> str | None:
+        row = self.conn.execute("SELECT status FROM intents WHERE id=?", (intent_id,)).fetchone()
+        return None if row is None else row["status"]
+
+    def set_intent_qty(self, intent_id: int, qty: int) -> None:
+        self.conn.execute("UPDATE intents SET qty=? WHERE id=?", (qty, intent_id))
+        self.conn.commit()
+
     def mark_intent(self, intent_id: int, status: str, order_id: str | None = None) -> None:
         if status not in _STATUSES:
             raise ValueError(f"unknown intent status {status!r}")

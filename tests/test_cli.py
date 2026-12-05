@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import pytest
 import yaml
-from alpaca.trading.enums import OrderSide
+from alpaca.trading.enums import OrderSide, QueryOrderStatus
 
 from tests.fakes import FakeProvider
 from valbot import cli
@@ -102,6 +102,8 @@ def fake(monkeypatch):
     monkeypatch.setattr(cli, "today", lambda settings: AS_OF)
     monkeypatch.setattr(cli, "refresh_data", lambda settings, as_of: 0)
     monkeypatch.setattr(cli, "prompt", never_prompted)
+    provider.sleeps = []
+    monkeypatch.setattr(cli, "sleep", provider.sleeps.append, raising=False)
     provider.built_with = built
     return provider
 
@@ -111,12 +113,15 @@ def run(paths, *args) -> int:
 
 
 def seed_intent(paths, as_of=PREV, side="buy", ticker="CHEAP", kind="entry",
-                position_id=None) -> int:
+                position_id=None, qty=2, status=None) -> int:
     store = paths.store()
     try:
         c = OptionContract(ticker, EXPIRY, 90.0)
-        return store.save_intent(as_of, OrderIntent(as_of, ticker, side, c, 2, 5.0, "seeded",
-                                                    kind, position_id=position_id))
+        iid = store.save_intent(as_of, OrderIntent(as_of, ticker, side, c, qty, 5.0, "seeded",
+                                                   kind, position_id=position_id))
+        if status is not None:
+            store.mark_intent(iid, status, f"o{iid}")
+        return iid
     finally:
         store.close()
 
@@ -510,3 +515,101 @@ def test_cli_bad_alpaca_paper_value_is_a_config_error(paths, client, fake, monke
     assert run(paths, "trade") == 1
     assert "ALPACA_PAPER" in output(capsys)
     client.cls.assert_not_called()
+
+
+# ---- sell reconciliation and re-flatten (ruling R18) ------------------------------
+
+class Orders:
+    """Alpaca orders by query: `open` for status=OPEN, `all` for status=ALL."""
+
+    def __init__(self, client):
+        self.open, self.all = [], []
+        client.inst.get_orders.side_effect = self
+
+    def __call__(self, req):
+        return list(self.open if req.status == QueryOrderStatus.OPEN else self.all)
+
+
+def order(iid, as_of=AS_OF, filled=0, avg=None):
+    return SimpleNamespace(id=f"o{iid}", client_order_id=f"valbot-{as_of:%Y%m%d}-{iid}",
+                           filled_qty=str(filled), filled_avg_price=None if avg is None else str(avg))
+
+
+def position_open(paths, pid) -> bool:
+    store = paths.store()
+    try:
+        return any(p.id == pid for p in store.open_positions())
+    finally:
+        store.close()
+
+
+def test_cli_second_flatten_same_day_resubmits(paths, client, fake):
+    seed_position(paths, "CHEAP", qty=3)
+    client.inst.submit_order.side_effect = RuntimeError("rejected")
+    assert run(paths, "kill", "--flatten") == 0
+    client.inst.submit_order.side_effect = lambda req: SimpleNamespace(id=f"o-{req.client_order_id}")
+    client.inst.submit_order.reset_mock()
+    assert run(paths, "kill", "--flatten") == 0
+    reqs = submitted(client)
+    assert [(r.symbol, r.qty, r.side) for r in reqs] == [
+        (OptionContract("CHEAP", EXPIRY, 90.0).symbol, 3, OrderSide.SELL)]
+
+
+def test_cli_trade_skips_sell_when_earlier_sell_already_filled(paths, client, fake):
+    paths.calibration(passed=True)
+    orders = Orders(client)
+    pid = seed_position(paths, "CHEAP", qty=3)
+    old_day = date(2025, 2, 27)
+    old = seed_intent(paths, as_of=old_day, side="sell", kind="exit", position_id=pid, qty=3,
+                      status="submitted")
+    new = seed_intent(paths, as_of=PREV, side="sell", kind="exit", position_id=pid, qty=3)
+    orders.all = [order(old, as_of=old_day, filled=3, avg=6.0)]  # filled after the scan
+    assert run(paths, "trade") == 0
+    client.inst.submit_order.assert_not_called()
+    assert not position_open(paths, pid)
+    assert intent_status(paths, new) == "cancelled"
+
+
+def test_cli_flatten_waits_for_cancel_and_applies_the_fill(paths, client, fake, monkeypatch):
+    orders = Orders(client)
+    pid = seed_position(paths, "CHEAP", qty=3)
+    x = seed_intent(paths, as_of=AS_OF, side="sell", kind="roll_out", position_id=pid, qty=3,
+                    status="submitted")
+    orders.open, orders.all = [order(x)], [order(x)]
+
+    def sleep(seconds):
+        fake.sleeps.append(seconds)
+        orders.open, orders.all = [], [order(x, filled=3, avg=6.0)]  # the cancel lost the race
+
+    monkeypatch.setattr(cli, "sleep", sleep, raising=False)
+    assert run(paths, "kill", "--flatten") == 0
+    client.inst.cancel_order_by_id.assert_called_once_with(f"o{x}")
+    assert len(fake.sleeps) == 1
+    assert not position_open(paths, pid)
+    client.inst.submit_order.assert_not_called()
+
+
+def test_cli_flatten_skips_and_reports_position_with_order_still_working(paths, client, fake,
+                                                                         capsys):
+    orders = Orders(client)
+    p1 = seed_position(paths, "CHEAP", qty=3)
+    seed_position(paths, "T", strike=125.0, qty=2)
+    x = seed_intent(paths, as_of=AS_OF, side="sell", kind="roll_out", position_id=p1, qty=3,
+                    status="submitted")
+    orders.open, orders.all = [order(x)], [order(x)]  # never cancels
+    assert run(paths, "kill", "--flatten") == 0
+    settings = load_settings(paths.config)
+    assert 0 < sum(fake.sleeps) <= settings.trading.cancel_wait_seconds
+    reqs = submitted(client)
+    assert [(r.symbol, r.qty) for r in reqs] == [(OptionContract("T", EXPIRY, 125.0).symbol, 2)]
+    out = output(capsys)
+    assert "still working" in out and OptionContract("CHEAP", EXPIRY, 90.0).symbol in out
+    assert position_open(paths, p1)
+
+
+def test_cli_trade_hints_when_only_todays_intents_are_pending(paths, client, fake, capsys):
+    paths.calibration(passed=True)
+    seed_intent(paths, as_of=AS_OF)
+    assert run(paths, "trade") == 0
+    client.inst.submit_order.assert_not_called()
+    assert "dated today" in output(capsys)

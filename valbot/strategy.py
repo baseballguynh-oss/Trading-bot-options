@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -319,14 +319,20 @@ def execute(as_of: date, provider: DataProvider, broker: Broker, store: Store,
             settings: Settings, allow_orders: bool,
             quote_fn: Callable[[OptionContract, date], OptionQuote | None] | None = None,
             kill: bool = False, flatten: bool = False,
-            intents_from: date | None = None) -> list[Fill]:
+            intents_from: date | None = None,
+            open_intent_ids: Collection[int] | None = None) -> list[Fill]:
     """Submit the day's pending intents (sells first) and apply the resulting fills.
 
     `intents_from` picks the pending intents of an earlier day (decided after that
     day's close) to execute on `as_of`; quotes, fills and positions are dated `as_of`.
     Only intents still 'pending' are processed, so a rerun never resubmits. Unfilled
     orders are left open; the caller cancels them at day end. A submit that raises
-    cancels that intent (no retry, so no duplicate) and records an "error" decision."""
+    cancels that intent (no retry, so no duplicate) and records an "error" decision.
+
+    Sells are reconciled against the store first (callers apply fills before calling):
+    a sell for a position that is no longer open is dropped, and its qty is capped at
+    the open qty minus the unfilled qty of other working sells for that position (the
+    broker's `open_intent_ids` plus sells submitted in this call)."""
     quote_fn = quote_fn or provider.quote
     pending = sorted(store.pending_intents(intents_from or as_of),
                      key=lambda i: i.side != "sell")
@@ -344,6 +350,9 @@ def execute(as_of: date, provider: DataProvider, broker: Broker, store: Store,
             refuse(it, "blocked", KILL_REASON)
         elif flatten and it.side == "buy":
             refuse(it, "blocked", f"{KILL_REASON}: flatten submits sells only")
+        elif it.side == "sell" and (dropped := _reconcile_sell(
+                it, store, as_of, set(open_intent_ids or ()) | set(submitted))) is not None:
+            refuse(it, "cancelled", dropped)
         elif (q := quote_fn(it.contract, as_of)) is None:
             refuse(it, "cancelled", "no quote at execution")
         else:
@@ -362,6 +371,34 @@ def execute(as_of: date, provider: DataProvider, broker: Broker, store: Store,
     fills = broker.poll_fills()
     apply_fills(fills, store, as_of, submitted, provider)
     return fills
+
+
+def _reconcile_sell(it: OrderIntent, store: Store, as_of: date,
+                    working_ids: set[int]) -> str | None:
+    """None when the sell may go (its qty possibly capped, with a "capped" decision);
+    otherwise why it is dropped. A sell without a position id is left as it is."""
+    if it.position_id is None:
+        return None
+    pos = next((p for p in store.open_positions() if p.id == it.position_id), None)
+    if pos is None:
+        return f"position {it.position_id} is no longer open; sell dropped"
+    working = 0
+    for wid in working_ids - {it.id}:
+        w = store.get_intent(wid)
+        if w is not None and w.side == "sell" and w.position_id == it.position_id:
+            working += max(w.qty - store.filled_qty(wid), 0)
+    cap = pos.qty - working
+    if cap <= 0:
+        return (f"position {pos.id} ({pos.qty} contracts) is covered by working sell orders "
+                f"({working}); sell dropped")
+    if it.qty > cap:
+        reason = (f"sell qty capped from {it.qty} to {cap}: position holds {pos.qty}, "
+                  f"working sells {working}")
+        it.qty = cap
+        store.set_intent_qty(it.id, cap)
+        store.save_decision(None, as_of, it.ticker, "capped", reason,
+                            {"intent_id": it.id, "kind": it.kind, "position_id": pos.id})
+    return None
 
 
 def _entry_spot(provider: DataProvider, ticker: str, as_of: date) -> tuple[float, str | None]:

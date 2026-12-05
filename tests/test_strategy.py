@@ -522,3 +522,71 @@ def test_no_valuation_otherwise_holds(provider, store, settings):
     dec = _decisions(store)
     t = dec[(dec.ticker == "T") & (dec.action == "hold")]
     assert t.reason.iloc[0].startswith("no valuation today")
+
+
+# ---- sell reconciliation (ruling R18b) ------------------------------------
+
+class RecordingBroker(ScriptedBroker):
+    """Records the intents (with the qty actually sent) instead of ids."""
+
+    def __init__(self):
+        super().__init__([])
+        self.sent: list[OrderIntent] = []
+
+    def submit(self, intent):
+        self.sent.append(OrderIntent(**{**intent.__dict__}))
+        return super().submit(intent)
+
+
+def _sell(store, pid, kind="exit", qty=3):
+    return _save(store, ticker="T", side="sell", kind=kind, qty=qty, position_id=pid,
+                 contract=OptionContract("T", date(2025, 8, 15), 125.0), reason=kind)
+
+
+def test_execute_drops_sell_for_closed_position(provider, store, settings):
+    pid = store.open_position(_position("T", date(2025, 8, 15), 125.0))
+    store.close_position(pid, AS_OF, 6.0, "sold earlier")
+    sell = _sell(store, pid)
+    broker = RecordingBroker()
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True)
+    assert broker.sent == []
+    assert _status(store, sell.id) == "cancelled"
+    dec = _decisions(store)
+    assert "no longer open" in dec[dec.ticker == "T"].reason.iloc[-1]
+
+
+def test_execute_caps_sell_at_open_qty_minus_working_sells(provider, store, settings):
+    pid = store.open_position(_position("T", date(2025, 8, 15), 125.0, qty=3))
+    working = _sell(store, pid, kind="roll_out", qty=2)
+    store.mark_intent(working.id, "submitted", "o-w")
+    sell = _sell(store, pid, kind="exit", qty=3)
+    broker = RecordingBroker()
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True,
+            open_intent_ids={working.id})
+    assert [(i.id, i.qty) for i in broker.sent] == [(sell.id, 1)]
+    assert store.get_intent(sell.id).qty == 1
+    dec = _decisions(store)
+    assert any("capped" in r for r in dec.reason)
+
+
+def test_execute_drops_sell_when_working_orders_cover_the_position(provider, store,
+                                                                   settings):
+    pid = store.open_position(_position("T", date(2025, 8, 15), 125.0, qty=3))
+    working = _sell(store, pid, kind="roll_out", qty=3)
+    store.mark_intent(working.id, "submitted", "o-w")
+    sell = _sell(store, pid, kind="exit", qty=3)
+    broker = RecordingBroker()
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True,
+            open_intent_ids={working.id})
+    assert broker.sent == []
+    assert _status(store, sell.id) == "cancelled"
+
+
+def test_execute_never_sells_a_position_twice_in_one_call(provider, store, settings):
+    pid = store.open_position(_position("T", date(2025, 8, 15), 125.0, qty=3))
+    first = _sell(store, pid, kind="exit", qty=3)
+    second = _sell(store, pid, kind="roll_out", qty=3)
+    broker = RecordingBroker()
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True)
+    assert [i.id for i in broker.sent] == [first.id]
+    assert _status(store, second.id) == "cancelled"
