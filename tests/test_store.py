@@ -1,0 +1,128 @@
+from datetime import date
+
+import pandas as pd
+import pytest
+
+from valbot.consensus import Consensus, ConsensusFailure, GateResult
+from valbot.exits import OpenPosition
+from valbot.options.chain import OptionContract
+from valbot.orders import OrderIntent
+from valbot.store import Store
+from valbot.valuation.base import ModelResult
+
+D = date(2026, 12, 4)
+C = OptionContract("ACME", date(2028, 1, 21), 100.0, "C")
+
+
+def _intent(**kw):
+    base = dict(as_of=D, ticker="ACME", side="buy", contract=C, qty=2,
+                limit_price=5.5, reason="cheap", kind="entry")
+    base.update(kw)
+    return OrderIntent(**base)
+
+
+def _pos():
+    return OpenPosition(None, "ACME", "Tech", C, 2, 5.0, 90.0, D, D, 0)
+
+
+@pytest.fixture
+def store():
+    s = Store(":memory:")
+    yield s
+    s.close()
+
+
+def test_roundtrip_position(store):
+    pid = store.open_position(_pos())
+    ps = store.open_positions()
+    assert len(ps) == 1 and ps[0].id == pid and ps[0].contract == C
+    assert ps[0].qty == 2 and ps[0].entry_date == D
+    store.close_position(pid, date(2026, 12, 20), 7.5, "target")
+    assert store.open_positions() == []
+    t = store.closed_trades()
+    assert len(t) == 1
+    row = t.iloc[0]
+    assert row["return_pct"] == pytest.approx(0.5)
+    assert row["pnl"] == pytest.approx(2.5 * 2 * 100)
+    assert row["symbol"] == C.symbol and row["reason"] == "target"
+    assert row["exit_date"] == "2026-12-20"
+
+
+def test_intent_unique_per_day(store):
+    a = store.save_intent(D, _intent())
+    b = store.save_intent(D, _intent(qty=9))
+    assert a == b
+    assert len(store.pending_intents(D)) == 1
+    other = store.save_intent(D, _intent(kind="roll_in"))
+    assert other != a
+
+
+def test_intent_lifecycle(store):
+    i = store.save_intent(D, _intent(position_id=3))
+    p = store.pending_intents(D)[0]
+    assert p.id == i and p.contract == C and p.position_id == 3 and p.as_of == D
+    store.mark_intent(i, "submitted", order_id="abc")
+    assert store.pending_intents(D) == []
+    store.record_fill(i, 1, 5.4, D)
+    with pytest.raises(ValueError):
+        store.mark_intent(i, "bogus")
+
+
+def test_iv_history_order_and_limit(store):
+    for d in range(1, 6):
+        store.save_iv("ACME", date(2026, 11, d), 0.2 + d / 100)
+    store.save_iv("ACME", date(2026, 11, 5), 0.5)  # upsert
+    store.save_iv("OTHER", date(2026, 11, 3), 0.9)
+    h = store.iv_history("ACME", date(2026, 11, 4), n=2)
+    assert h == pytest.approx([0.23, 0.24])
+    assert len(store.iv_history("ACME", date(2026, 12, 1))) == 5
+
+
+def test_valuations_persist_na_reason(store):
+    rid = store.start_run("paper", "scan", False, "n")
+    store.save_valuations(rid, D, "ACME", [
+        ModelResult.ok("dcf", "intrinsic", 120.0, "ok", g=0.05),
+        ModelResult.na("ddm", "intrinsic", "no dividends"),
+    ])
+    df = store.valuations_for(D, "ACME")
+    assert len(df) == 2
+    na = df[df["model"] == "ddm"].iloc[0]
+    assert pd.isna(na["value"]) and na["reason"] == "no dividends"
+
+
+def test_consensus_and_decisions(store):
+    rid = store.start_run("paper", "scan", True, "forced", as_of=D)
+    r = ModelResult.ok("dcf", "intrinsic", 120.0, "ok")
+    c = Consensus(120.0, 0.1, 100.0, 130.0, 3, 0.8, "standard", [r],
+                  [(ModelResult.na("x", "f", "bad"), "outlier")], {"dcf": 1.0}, 0.5)
+    store.save_consensus(rid, D, "ACME", 90.0, c, GateResult(True, 0.25, "ok"))
+    store.save_consensus(rid, D, "FAIL", 50.0, ConsensusFailure("too few"), None)
+    store.save_consensus(rid, D, "NONE", 50.0, None, None)
+    df = store.consensus_for(D)
+    assert set(df["ticker"]) == {"ACME", "FAIL", "NONE"}
+    assert df[df["ticker"] == "ACME"].iloc[0]["consensus"] == 120.0
+    assert df[df["ticker"] == "FAIL"].iloc[0]["reason"] == "too few"
+    store.save_decision(rid, D, "ACME", "buy", "cheap", {"x": 1})
+    d = store.decisions_for(D)
+    assert d.iloc[0]["action"] == "buy" and '"x": 1' in d.iloc[0]["details"]
+    runs = store.runs_for(D)
+    assert len(runs) == 1 and bool(runs.iloc[0]["forced"]) is True
+
+
+def test_equity_upsert_and_curve(store):
+    store.save_equity(date(2026, 12, 1), 100.0, 10.0)
+    store.save_equity(date(2026, 12, 2), 105.0, 12.0)
+    store.save_equity(date(2026, 12, 1), 101.0, 10.0)
+    s = store.equity_curve()
+    assert list(s.values) == [101.0, 105.0]
+    assert s.index[0] == date(2026, 12, 1)
+
+
+def test_file_store(tmp_path):
+    p = tmp_path / "v.db"
+    s = Store(p)
+    s.open_position(_pos())
+    s.close()
+    s2 = Store(p)
+    assert len(s2.open_positions()) == 1
+    s2.close()

@@ -1,0 +1,228 @@
+"""SQLite persistence (spec §13). Dates are ISO TEXT, dicts are JSON TEXT."""
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import asdict
+from datetime import date, datetime
+from pathlib import Path
+
+import pandas as pd
+
+from valbot.consensus import Consensus, ConsensusFailure, GateResult
+from valbot.exits import OpenPosition
+from valbot.options.chain import OptionContract
+from valbot.orders import OrderIntent
+from valbot.valuation.base import ModelResult
+
+_SCHEMA = Path(__file__).with_name("schema.sql")
+_STATUSES = {"pending", "submitted", "filled", "partial", "cancelled", "blocked"}
+
+
+def _iso(d: date) -> str:
+    return d.isoformat()
+
+
+def _res(r: ModelResult) -> dict:
+    return asdict(r)
+
+
+class Store:
+    def __init__(self, path: Path | str):
+        self.conn = sqlite3.connect(str(path))
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(_SCHEMA.read_text())
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def _df(self, sql: str, params: tuple = ()) -> pd.DataFrame:
+        return pd.read_sql_query(sql, self.conn, params=params)
+
+    # runs -------------------------------------------------------------
+    def start_run(self, mode: str, kind: str, forced: bool, note: str,
+                  as_of: date | None = None) -> int:
+        now = datetime.now()  # run timestamp only; engine modules never read the clock
+        cur = self.conn.execute(
+            "INSERT INTO runs(started, as_of, mode, kind, forced, note) VALUES (?,?,?,?,?,?)",
+            (now.isoformat(timespec="seconds"), _iso(as_of or now.date()), mode, kind, int(forced), note),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def runs_for(self, as_of: date) -> pd.DataFrame:
+        return self._df("SELECT * FROM runs WHERE as_of=? ORDER BY id", (_iso(as_of),))
+
+    # valuations / consensus / decisions -------------------------------
+    def save_valuations(self, run_id: int, as_of: date, ticker: str,
+                        results: list[ModelResult]) -> None:
+        self.conn.executemany(
+            "INSERT INTO valuations(run_id, as_of, ticker, model, family, value, reason, inputs)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            [(run_id, _iso(as_of), ticker, r.model, r.family, r.value, r.reason,
+              json.dumps(r.inputs, default=str)) for r in results],
+        )
+        self.conn.commit()
+
+    def valuations_for(self, as_of: date, ticker: str) -> pd.DataFrame:
+        return self._df(
+            "SELECT * FROM valuations WHERE as_of=? AND ticker=? ORDER BY id",
+            (_iso(as_of), ticker))
+
+    def save_consensus(self, run_id: int, as_of: date, ticker: str, price: float | None,
+                       c: Consensus | ConsensusFailure | None,
+                       gate: GateResult | None) -> None:
+        reason = ""
+        cols: dict = {}
+        if isinstance(c, Consensus):
+            cols = dict(
+                consensus=c.consensus, spread_cv=c.spread_cv, min_value=c.min_value,
+                max_value=c.max_value, n_families=c.n_families, confidence=c.confidence,
+                profile=c.profile, reverse_dcf_score=c.reverse_dcf_score,
+                weights=json.dumps(c.weights),
+                used=json.dumps([_res(r) for r in c.used], default=str),
+                dropped=json.dumps([[_res(r), why] for r, why in c.dropped], default=str),
+            )
+        elif isinstance(c, ConsensusFailure):
+            reason = c.reason
+        else:
+            reason = "no consensus"
+        if gate is not None:
+            cols.update(gate_passed=int(gate.passed), margin_of_safety=gate.margin_of_safety)
+            reason = gate.reason if not reason else f"{reason}; {gate.reason}"
+        cols.update(run_id=run_id, as_of=_iso(as_of), ticker=ticker, price=price, reason=reason)
+        names = ", ".join(cols)
+        marks = ", ".join("?" for _ in cols)
+        self.conn.execute(f"INSERT INTO consensus({names}) VALUES ({marks})", tuple(cols.values()))
+        self.conn.commit()
+
+    def consensus_for(self, as_of: date) -> pd.DataFrame:
+        return self._df("SELECT * FROM consensus WHERE as_of=? ORDER BY id", (_iso(as_of),))
+
+    def save_decision(self, run_id: int, as_of: date, ticker: str, action: str,
+                      reason: str, details: dict) -> None:
+        self.conn.execute(
+            "INSERT INTO decisions(run_id, as_of, ticker, action, reason, details)"
+            " VALUES (?,?,?,?,?,?)",
+            (run_id, _iso(as_of), ticker, action, reason, json.dumps(details, default=str)))
+        self.conn.commit()
+
+    def decisions_for(self, as_of: date) -> pd.DataFrame:
+        return self._df("SELECT * FROM decisions WHERE as_of=? ORDER BY id", (_iso(as_of),))
+
+    # intents / fills --------------------------------------------------
+    def save_intent(self, as_of: date, intent: OrderIntent) -> int:
+        k = (_iso(as_of), intent.ticker, intent.side, intent.kind)
+        row = self.conn.execute(
+            "SELECT id FROM intents WHERE as_of=? AND ticker=? AND side=? AND kind=?", k
+        ).fetchone()
+        if row:
+            return int(row["id"])
+        c = intent.contract
+        cur = self.conn.execute(
+            "INSERT INTO intents(as_of, ticker, side, kind, underlying, expiry, strike, right,"
+            " qty, limit_price, reason, position_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (*k, c.underlying, _iso(c.expiry), c.strike, c.right, intent.qty,
+             intent.limit_price, intent.reason, intent.position_id))
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def pending_intents(self, as_of: date) -> list[OrderIntent]:
+        rows = self.conn.execute(
+            "SELECT * FROM intents WHERE as_of=? AND status='pending' ORDER BY id",
+            (_iso(as_of),)).fetchall()
+        return [OrderIntent(
+            as_of=date.fromisoformat(r["as_of"]), ticker=r["ticker"], side=r["side"],
+            contract=OptionContract(r["underlying"], date.fromisoformat(r["expiry"]),
+                                    r["strike"], r["right"]),
+            qty=r["qty"], limit_price=r["limit_price"], reason=r["reason"], kind=r["kind"],
+            position_id=r["position_id"], id=r["id"]) for r in rows]
+
+    def mark_intent(self, intent_id: int, status: str, order_id: str | None = None) -> None:
+        if status not in _STATUSES:
+            raise ValueError(f"unknown intent status {status!r}")
+        self.conn.execute(
+            "UPDATE intents SET status=?, order_id=COALESCE(?, order_id) WHERE id=?",
+            (status, order_id, intent_id))
+        self.conn.commit()
+
+    def record_fill(self, intent_id: int, filled_qty: int, price: float, as_of: date) -> None:
+        self.conn.execute(
+            "INSERT INTO fills(intent_id, as_of, filled_qty, price) VALUES (?,?,?,?)",
+            (intent_id, _iso(as_of), filled_qty, price))
+        self.conn.commit()
+
+    # positions --------------------------------------------------------
+    def open_position(self, pos: OpenPosition) -> int:
+        c = pos.contract
+        cur = self.conn.execute(
+            "INSERT INTO positions(ticker, sector, underlying, expiry, strike, right, symbol,"
+            " qty, entry_premium, entry_spot, entry_date, first_entry_date, rolls)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (pos.ticker, pos.sector, c.underlying, _iso(c.expiry), c.strike, c.right, c.symbol,
+             pos.qty, pos.entry_premium, pos.entry_spot, _iso(pos.entry_date),
+             _iso(pos.first_entry_date), pos.rolls))
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def close_position(self, position_id: int, as_of: date, exit_price: float,
+                       reason: str) -> None:
+        row = self.conn.execute(
+            "SELECT entry_premium, qty FROM positions WHERE id=? AND status='open'",
+            (position_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"no open position {position_id}")
+        prem, qty = row["entry_premium"], row["qty"]
+        self.conn.execute(
+            "UPDATE positions SET status='closed', exit_date=?, exit_price=?, return_pct=?,"
+            " pnl=?, exit_reason=? WHERE id=?",
+            (_iso(as_of), exit_price, exit_price / prem - 1, (exit_price - prem) * qty * 100,
+             reason, position_id))
+        self.conn.commit()
+
+    def open_positions(self) -> list[OpenPosition]:
+        rows = self.conn.execute(
+            "SELECT * FROM positions WHERE status='open' ORDER BY id").fetchall()
+        return [OpenPosition(
+            id=r["id"], ticker=r["ticker"], sector=r["sector"],
+            contract=OptionContract(r["underlying"], date.fromisoformat(r["expiry"]),
+                                    r["strike"], r["right"]),
+            qty=r["qty"], entry_premium=r["entry_premium"], entry_spot=r["entry_spot"],
+            entry_date=date.fromisoformat(r["entry_date"]),
+            first_entry_date=date.fromisoformat(r["first_entry_date"]),
+            rolls=r["rolls"]) for r in rows]
+
+    def closed_trades(self) -> pd.DataFrame:
+        return self._df(
+            "SELECT id, ticker, sector, symbol, qty, entry_date, first_entry_date, exit_date,"
+            " entry_premium, exit_price, return_pct, pnl, exit_reason AS reason, rolls"
+            " FROM positions WHERE status='closed' ORDER BY exit_date, id")
+
+    # iv / equity ------------------------------------------------------
+    def save_iv(self, ticker: str, as_of: date, atm_iv: float) -> None:
+        self.conn.execute(
+            "INSERT INTO iv_history(ticker, as_of, atm_iv) VALUES (?,?,?)"
+            " ON CONFLICT(ticker, as_of) DO UPDATE SET atm_iv=excluded.atm_iv",
+            (ticker, _iso(as_of), atm_iv))
+        self.conn.commit()
+
+    def iv_history(self, ticker: str, end: date, n: int = 252) -> list[float]:
+        rows = self.conn.execute(
+            "SELECT atm_iv FROM iv_history WHERE ticker=? AND as_of<=?"
+            " ORDER BY as_of DESC LIMIT ?", (ticker, _iso(end), n)).fetchall()
+        return [r["atm_iv"] for r in reversed(rows)]
+
+    def save_equity(self, as_of: date, equity: float, open_equity: float) -> None:
+        self.conn.execute(
+            "INSERT INTO daily_equity(as_of, equity, open_equity) VALUES (?,?,?)"
+            " ON CONFLICT(as_of) DO UPDATE SET equity=excluded.equity,"
+            " open_equity=excluded.open_equity",
+            (_iso(as_of), equity, open_equity))
+        self.conn.commit()
+
+    def equity_curve(self) -> pd.Series:
+        rows = self.conn.execute("SELECT as_of, equity FROM daily_equity ORDER BY as_of").fetchall()
+        return pd.Series([r["equity"] for r in rows],
+                         index=[date.fromisoformat(r["as_of"]) for r in rows],
+                         dtype=float, name="equity")

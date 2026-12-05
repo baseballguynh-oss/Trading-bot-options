@@ -31,6 +31,9 @@ valbot = "valbot.cli:main"
 [tool.setuptools.packages.find]
 include = ["valbot*"]
 
+[tool.setuptools.package-data]
+valbot = ["schema.sql"]
+
 [tool.pytest.ini_options]
 addopts = "-m 'not network'"
 markers = ["network: tests that hit live network services (skipped by default)"]
