@@ -49,6 +49,20 @@ def _monthly_returns(close: pd.Series) -> pd.Series:
     return month_end.pct_change().dropna()
 
 
+def beta_from_closes(ticker: str, as_of: date, stock_close: pd.Series,
+                     market_close: pd.Series, settings: Settings) -> float:
+    """Regression beta on the last BETA_MONTHS monthly returns against the benchmark
+    (closes up to `as_of`). Shared by the historical and live providers."""
+    stock = _monthly_returns(stock_close)
+    market = _monthly_returns(market_close)
+    joined = pd.concat([stock, market], axis=1, join="inner").dropna().iloc[-BETA_MONTHS:]
+    if len(joined) < BETA_MONTHS:
+        log.info("%s: only %d monthly returns for beta on %s (want %d)",
+                 ticker, len(joined), as_of, BETA_MONTHS)
+    return regress_beta(joined.iloc[:, 0].tolist(), joined.iloc[:, 1].tolist(),
+                        settings.valuation)
+
+
 class HistoricalProvider:
     def __init__(self, settings: Settings, edgar: EdgarClient, prices: Mapping[str, pd.DataFrame],
                  rates: RateHistory, universe_df: pd.DataFrame, sic_by_ticker: Mapping[str, int],
@@ -131,14 +145,8 @@ class HistoricalProvider:
         return float(np.log(c).diff().dropna().std() * math.sqrt(TRADING_DAYS))
 
     def _beta(self, ticker: str, as_of: date) -> float:
-        stock = _monthly_returns(self._close_series(ticker, as_of))
-        market = _monthly_returns(self._close_series(BENCHMARK, as_of))
-        joined = pd.concat([stock, market], axis=1, join="inner").dropna().iloc[-BETA_MONTHS:]
-        if len(joined) < BETA_MONTHS:
-            log.info("%s: only %d monthly returns for beta on %s (want %d)",
-                     ticker, len(joined), as_of, BETA_MONTHS)
-        return regress_beta(joined.iloc[:, 0].tolist(), joined.iloc[:, 1].tolist(),
-                            self.settings.valuation)
+        return beta_from_closes(ticker, as_of, self._close_series(ticker, as_of),
+                                self._close_series(BENCHMARK, as_of), self.settings)
 
     def _aaa(self, as_of: date) -> float:
         v = value_asof(self.rates.aaa, as_of)
