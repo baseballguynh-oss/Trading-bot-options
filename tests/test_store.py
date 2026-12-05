@@ -173,3 +173,25 @@ def test_add_to_position_averages_premium(store):
     assert p.qty == 4 and p.entry_premium == pytest.approx(6.0)
     with pytest.raises(ValueError):
         store.add_to_position(pid, 0, 7.0)
+
+
+def test_save_intent_force_new_supersedes_same_key_row():
+    from datetime import date as _date
+
+    from valbot.options.chain import OptionContract as _C
+    from valbot.orders import OrderIntent as _I
+    s = Store(":memory:")
+    d = _date(2025, 3, 3)
+    it = _I(d, "CHEAP", "sell", _C("CHEAP", _date(2025, 9, 19), 90.0), 3, 5.0, "flatten",
+            "exit", position_id=1)
+    old = s.save_intent(d, it)
+    s.mark_intent(old, "submitted", "o-old")
+    new = s.save_intent(d, it, force_new=True)
+    assert new != old
+    assert s.intent_status(old) == "cancelled" and s.intent_status(new) == "pending"
+    assert s.get_intent(old).kind == "exit"  # the stored tag never leaks out
+    assert [i.id for i in s.pending_intents(d)] == [new]
+    assert s.save_intent(d, it) == new  # normal dedupe unchanged, finds the live row
+    third = s.save_intent(d, it, force_new=True)  # a second retry also works
+    assert third not in (old, new) and s.intent_status(new) == "cancelled"
+    s.close()

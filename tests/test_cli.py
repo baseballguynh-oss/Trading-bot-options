@@ -613,3 +613,47 @@ def test_cli_trade_hints_when_only_todays_intents_are_pending(paths, client, fak
     assert run(paths, "trade") == 0
     client.inst.submit_order.assert_not_called()
     assert "dated today" in output(capsys)
+
+
+def test_cli_reflatten_after_accepted_unfilled_order_uses_a_new_client_id(paths, client,
+                                                                          fake):
+    """First flatten: Alpaca accepts the sell, it does not fill, the kill cancels it.
+    The retry must be a new intent (new client_order_id: Alpaca rejects duplicates) and
+    its fill must be attributed to the new intent."""
+    orders = Orders(client)
+    pid = seed_position(paths, "CHEAP", qty=3)
+    seen = []
+
+    def accept_unfilled(req):
+        if req.client_order_id in seen:
+            raise RuntimeError("422 client_order_id must be unique")
+        seen.append(req.client_order_id)
+        return SimpleNamespace(id=f"o-{req.client_order_id}")
+
+    client.inst.submit_order.side_effect = accept_unfilled
+    assert run(paths, "kill", "--flatten") == 0
+    assert len(seen) == 1
+    first_iid = int(seen[0].rsplit("-", 1)[-1])
+
+    def accept_and_fill(req):
+        accept_unfilled(req)
+        orders.all = [SimpleNamespace(id=f"o-{req.client_order_id}",
+                                      client_order_id=req.client_order_id, filled_qty="3",
+                                      filled_avg_price="6.0")]
+        return SimpleNamespace(id=f"o-{req.client_order_id}")
+
+    client.inst.submit_order.reset_mock()
+    client.inst.submit_order.side_effect = accept_and_fill
+    assert run(paths, "kill", "--flatten") == 0
+    reqs = submitted(client)
+    assert len(reqs) == 1 and reqs[0].client_order_id != seen[0]
+    assert reqs[0].side == OrderSide.SELL and reqs[0].qty == 3
+    new_iid = int(reqs[0].client_order_id.rsplit("-", 1)[-1])
+    store = paths.store()
+    try:
+        assert store.filled_qty(new_iid) == 3 and store.filled_qty(first_iid) == 0
+        assert store.intent_status(first_iid) == "cancelled"
+        assert store.intent_status(new_iid) == "filled"
+    finally:
+        store.close()
+    assert not position_open(paths, pid)

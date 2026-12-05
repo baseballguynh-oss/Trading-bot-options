@@ -121,8 +121,8 @@ class TradingConfig(_Section):
     execute_time: str
     scan_time: str
     max_spot_age_days: int
-    cancel_wait_seconds: float   # kill --flatten: wait this long for cancels to settle
-    cancel_poll_seconds: float
+    cancel_wait_seconds: float = Field(ge=0)  # kill --flatten: wait for cancels to settle
+    cancel_poll_seconds: float = Field(gt=0)
 
 
 class PathsConfig(_Section):

@@ -59,3 +59,12 @@ def test_alpaca_paper_recognised_tokens(raw, expected):
 def test_alpaca_paper_typo_raises(raw):
     with pytest.raises(ValueError, match="ALPACA_PAPER"):
         load_settings(env={"ALPACA_PAPER": raw})
+
+
+@pytest.mark.parametrize("override", ["cancel_wait_seconds: -1", "cancel_poll_seconds: 0",
+                                      "cancel_poll_seconds: -0.5"])
+def test_cancel_wait_settings_validated(tmp_path, override):
+    p = tmp_path / "o.yaml"
+    p.write_text(f"trading: {{{override}}}\n")
+    with pytest.raises(ValidationError):
+        load_settings(p, env={})

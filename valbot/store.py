@@ -16,6 +16,7 @@ from valbot.orders import OrderIntent
 from valbot.valuation.base import ModelResult
 
 _SCHEMA = Path(__file__).with_name("schema.sql")
+_SUPERSEDED_TAG = ":superseded:"  # kind suffix of a row retired by save_intent(force_new)
 _STATUSES = {"pending", "submitted", "filled", "partial", "cancelled", "blocked"}
 
 
@@ -122,13 +123,23 @@ class Store:
         return self._df("SELECT * FROM decisions WHERE as_of=? ORDER BY id", (_iso(as_of),))
 
     # intents / fills --------------------------------------------------
-    def save_intent(self, as_of: date, intent: OrderIntent) -> int:
+    def save_intent(self, as_of: date, intent: OrderIntent, force_new: bool = False) -> int:
+        """Insert the intent, or return the id of the same-day row with the same
+        (ticker, side, kind): a rerun never duplicates. `force_new` (kill --flatten retry
+        only) retires that row instead: it becomes 'cancelled' (unless it has fills) and
+        its stored kind is tagged ':superseded:<id>' to free the key, so the new row gets
+        a new id and thus a new broker client_order_id. Reads strip the tag."""
         k = (_iso(as_of), intent.ticker, intent.side, intent.kind)
         row = self.conn.execute(
-            "SELECT id FROM intents WHERE as_of=? AND ticker=? AND side=? AND kind=?", k
+            "SELECT id, status FROM intents WHERE as_of=? AND ticker=? AND side=? AND kind=?", k
         ).fetchone()
-        if row:
+        if row and not force_new:
             return int(row["id"])
+        if row:
+            keep = row["status"] in ("filled", "partial")
+            self.conn.execute(
+                "UPDATE intents SET kind = kind || ? || id, status = ? WHERE id = ?",
+                (_SUPERSEDED_TAG, row["status"] if keep else "cancelled", row["id"]))
         c = intent.contract
         cur = self.conn.execute(
             "INSERT INTO intents(as_of, ticker, side, kind, underlying, expiry, strike, right,"
@@ -144,7 +155,8 @@ class Store:
             as_of=date.fromisoformat(r["as_of"]), ticker=r["ticker"], side=r["side"],
             contract=OptionContract(r["underlying"], date.fromisoformat(r["expiry"]),
                                     r["strike"], r["right"]),
-            qty=r["qty"], limit_price=r["limit_price"], reason=r["reason"], kind=r["kind"],
+            qty=r["qty"], limit_price=r["limit_price"], reason=r["reason"],
+            kind=r["kind"].split(_SUPERSEDED_TAG)[0],
             position_id=r["position_id"], id=r["id"])
 
     def pending_intents(self, as_of: date) -> list[OrderIntent]:

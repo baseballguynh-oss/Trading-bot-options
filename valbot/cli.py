@@ -38,6 +38,7 @@ from valbot.data.rates import RateHistory, aaa_yield, treasury_10y
 from valbot.data.universe import current_sp500
 from valbot.data.yfinance_live import CACHE_SUBDIR, HISTORY_DAYS, LiveProvider
 from valbot.gate import FORCE_LIVE_REASON, FORCED_PREFIX, orders_allowed
+from valbot.orders import OrderIntent
 from valbot.reporting.daily import write_daily_summary
 from valbot.risk import LiveTradingRefused, activate_kill, clear_kill, kill_switch_active
 from valbot.scheduler import build_scheduler, is_trading_day, previous_trading_day
@@ -425,12 +426,17 @@ def cmd_kill(args, settings: Settings) -> int:
         sells = manage_positions(as_of, provider, store, settings, Calibration.default(),
                                  _rng(as_of), broker.account(), valuations={}, flatten=True,
                                  run_id=run_id, kill=True)
-        for it in sells:  # a reused same-day intent that is no longer working: re-arm it
+        # A same-day flatten sell reused by the dedupe that is no longer working (failed,
+        # cancelled or expired) is retried as a NEW intent: a new id means a new
+        # client_order_id (Alpaca rejects duplicates) and clean fill attribution.
+        for i, it in enumerate(sells):
             pos = store.get_position(it.position_id)
-            if (it.id not in working and store.intent_status(it.id) != "pending"
-                    and pos is not None):
-                store.set_intent_qty(it.id, pos.qty)
-                store.mark_intent(it.id, "pending")
+            if it.id in working or store.intent_status(it.id) == "pending" or pos is None:
+                continue
+            fresh = OrderIntent(as_of, it.ticker, "sell", it.contract, pos.qty, it.limit_price,
+                                it.reason, it.kind, position_id=pos.id)
+            fresh.id = store.save_intent(as_of, fresh, force_new=True)
+            sells[i] = fresh
         keep = {it.id for it in sells}
         for it in store.all_pending_intents():  # no second sell for the same position
             if it.id not in keep:
