@@ -88,6 +88,14 @@ class Calibration:
             raise CalibrationError(f"{path}: meta must be an object")
         return cls(num_map("multipliers"), num_map("kappa"), float(dte), gate, meta)
 
+    def save(self, path: Path | str) -> None:
+        """Write the calibration as JSON (the format `load` reads)."""
+        data = {"multipliers": self.multipliers, "kappa": self.kappa,
+                "dte_multiplier": self.dte_multiplier, "gate_passed": self.gate_passed,
+                "meta": self.meta}
+        Path(path).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n",
+                              encoding="utf-8")
+
 
 # ---- valuation ----------------------------------------------------------------
 

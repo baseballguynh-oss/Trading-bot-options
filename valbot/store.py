@@ -100,6 +100,16 @@ class Store:
     def consensus_for(self, as_of: date) -> pd.DataFrame:
         return self._df("SELECT * FROM consensus WHERE as_of=? ORDER BY id", (_iso(as_of),))
 
+    def all_valuations(self) -> pd.DataFrame:
+        """Every stored model value (as_of, ticker, model, value), oldest first."""
+        return self._df("SELECT as_of, ticker, model, value FROM valuations ORDER BY as_of, id")
+
+    def all_consensus(self) -> pd.DataFrame:
+        """Every stored consensus row (as_of, ticker, price, consensus, gate_passed,
+        margin_of_safety), oldest first."""
+        return self._df("SELECT as_of, ticker, price, consensus, gate_passed, margin_of_safety"
+                        " FROM consensus ORDER BY as_of, id")
+
     def save_decision(self, run_id: int, as_of: date, ticker: str, action: str,
                       reason: str, details: dict) -> None:
         self.conn.execute(
