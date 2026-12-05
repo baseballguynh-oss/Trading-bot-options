@@ -52,10 +52,75 @@ def test_tag_fallback():
     assert t.annual("revenue", date(2017, 1, 1)) == [55.0]
 
 
-def test_first_tag_with_visible_facts_wins():
-    t = table({"Revenues": [annual_row(2015, 1.0)],
-               "SalesRevenueNet": [annual_row(2015, 2.0), annual_row(2016, 3.0)]})
-    assert t.annual("revenue", date(2018, 1, 1)) == [1.0]
+def test_annual_series_merges_across_tags_by_period():
+    t = table({"Revenues": [annual_row(y, 100.0 + y - 2015) for y in (2015, 2016, 2017)],
+               "RevenueFromContractWithCustomerExcludingAssessedTax":
+                   [annual_row(y, 200.0 + y - 2018) for y in (2018, 2019, 2020, 2021)]})
+    assert t.annual("revenue", date(2022, 6, 1)) == [101.0, 102.0, 200.0, 201.0, 202.0, 203.0]  # last six of seven periods
+    # on a period both cover, the higher-priority tag wins
+    t2 = table({"Revenues": [annual_row(2018, 1.0)],
+                "SalesRevenueNet": [annual_row(2018, 2.0), annual_row(2019, 3.0)]})
+    assert t2.annual("revenue", date(2021, 1, 1)) == [1.0, 3.0]
+
+
+def test_ttm_uses_newest_period_across_tags():
+    t = table({"Revenues": [annual_row(2017, 103.0)],
+               "RevenueFromContractWithCustomerExcludingAssessedTax": [
+                   annual_row(2021, 500.0),
+                   row("2022-03-31", 130.0, "2022-05-05", start="2022-01-01", form="10-Q"),
+                   row("2021-03-31", 120.0, "2022-05-05", start="2021-01-01", form="10-Q")]})
+    assert t.ttm("revenue", date(2022, 6, 1)) == 500.0 + 130.0 - 120.0
+
+
+def test_instant_picks_newest_period_across_tags():
+    t = table({"LongTermDebt": [row("2016-12-31", 5.0, "2017-02-20")],
+               "LongTermDebtNoncurrent": [row("2021-12-31", 500.0, "2022-02-20")]})
+    assert build(_debt_base(t), as_of=date(2022, 6, 1)).total_debt == 500.0
+
+
+def _debt_base(t):
+    rev = [annual_row(y, 100.0 + y) for y in (2019, 2020, 2021)]
+    cover = [row("2022-01-31", 10.0, "2022-02-20")]
+    return table({"Revenues": rev, "dei:EntityCommonStockSharesOutstanding": cover,
+                  **{k: v for k, v in _tags_of(t).items()}})
+
+
+def _tags_of(t):
+    out = {}
+    for f in t.rows:
+        r = row(f.end.isoformat(), f.value, f.filed.isoformat(), form=f.form)
+        out.setdefault(f.tag, []).append(r)
+    return out
+
+
+def test_total_debt_parts_must_share_an_end_date():
+    t = table({"LongTermDebtNoncurrent": [row("2021-12-31", 40.0, "2022-02-20")],
+               "LongTermDebtCurrent": [row("2020-12-31", 7.0, "2021-02-20")]})
+    assert build(_debt_base(t), as_of=date(2022, 6, 1)).total_debt == 40.0
+
+
+def test_units_are_not_mixed():
+    t = FactTable.from_companyfacts({"facts": {"us-gaap": {"EarningsPerShareDiluted": {"units": {
+        "USD/shares": [annual_row(2020, 0.9)],
+        "EUR/shares": [annual_row(2020, 7.0, filed="2021-03-01")]}}}}})
+    assert t.annual("eps", date(2022, 1, 1)) == [0.9]
+    t = FactTable.from_companyfacts({"facts": {"us-gaap": {"Revenues": {"units": {
+        "USD": [annual_row(2020, 5.0)], "EUR": [annual_row(2020, 9.0, filed="2021-03-01")]}}}}})
+    assert t.annual("revenue", date(2022, 1, 1)) == [5.0]
+
+
+def test_multi_class_cover_shares_are_summed():
+    t = table({"dei:EntityCommonStockSharesOutstanding": [
+        row("2021-07-25", 300.0, "2021-08-05"), row("2021-07-25", 50.0, "2021-08-05"),
+        row("2021-01-25", 999.0, "2021-02-05")]})
+    assert t.shares_outstanding(date(2021, 9, 1)) == 350.0
+
+
+def test_weighted_average_preferred_over_cover_page():
+    t = table({"WeightedAverageNumberOfDilutedSharesOutstanding": [
+                   row("2021-06-30", 400.0, "2021-08-05", start="2021-04-01", form="10-Q")],
+               "dei:EntityCommonStockSharesOutstanding": [row("2021-07-25", 300.0, "2021-08-05")]})
+    assert t.shares_outstanding(date(2021, 9, 1)) == 400.0
 
 
 def test_annual_only_takes_10k_with_annual_duration():
@@ -134,8 +199,8 @@ def test_cumulative_splits_and_share_counts():
         "dei:EntityCommonStockSharesOutstanding": [row("2020-02-10", 100.0, "2020-02-20")],
     })
     assert t.annual("eps", date(2021, 6, 1), splits=splits) == [1.0]
-    assert t.instant("shares", date(2021, 6, 1), splits=splits) == 600.0
-    assert t.instant("shares", date(2021, 1, 1), splits=splits) == 200.0  # 2nd split not yet
+    assert t.shares_outstanding(date(2021, 6, 1), splits=splits) == 600.0
+    assert t.shares_outstanding(date(2021, 1, 1), splits=splits) == 200.0  # 2nd split not yet
 
 
 def test_ttm_eps_split_adjusted_across_filings():
@@ -267,4 +332,4 @@ def test_snapshot_eps_split_adjusted_end_to_end():
 
 def test_tags_primary_entries():
     assert TAGS["revenue"][0] == "Revenues"
-    assert TAGS["shares"][0] == "dei:EntityCommonStockSharesOutstanding"
+    assert TAGS["shares"][1] == "dei:EntityCommonStockSharesOutstanding"

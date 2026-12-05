@@ -31,8 +31,20 @@ TAGS: dict[str, list[str]] = {
         "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
         "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
     ],
-    "shares": ["dei:EntityCommonStockSharesOutstanding", "WeightedAverageNumberOfDilutedSharesOutstanding"],
+    # Total across share classes first; cover-page counts are per class (summed as a fallback).
+    "shares": ["WeightedAverageNumberOfDilutedSharesOutstanding", "dei:EntityCommonStockSharesOutstanding"],
 }
+
+USD, USD_PER_SHARE, SHARES = "USD", "USD/shares", "shares"
+
+
+def unit_for(field: str) -> str:
+    """Expected XBRL unit of a field's facts; other units (EUR, pure, ...) are ignored."""
+    if field in ("eps", "dps"):
+        return USD_PER_SHARE
+    if field == "shares":
+        return SHARES
+    return USD
 
 PER_SHARE_FIELDS = frozenset({"eps", "dps"})   # divided by later splits
 SHARE_COUNT_FIELDS = frozenset({"shares"})     # multiplied by later splits
@@ -47,6 +59,7 @@ DAYS_PER_YEAR = 365
 
 
 class Fact(NamedTuple):
+    unit: str
     tag: str          # us-gaap name, or "dei:<name>" for cover-page facts
     start: date | None
     end: date
@@ -82,12 +95,12 @@ class FactTable:
         for taxonomy, tags in data.get("facts", {}).items():
             prefix = "" if taxonomy == "us-gaap" else f"{taxonomy}:"
             for name, body in tags.items():
-                for entries in body.get("units", {}).values():
+                for unit, entries in body.get("units", {}).items():
                     for e in entries:
                         if "end" not in e or "val" not in e or "filed" not in e:
                             continue
                         rows.append(Fact(
-                            tag=prefix + name,
+                            unit=unit, tag=prefix + name,
                             start=date.fromisoformat(e["start"]) if e.get("start") else None,
                             end=date.fromisoformat(e["end"]),
                             value=float(e["val"]),
@@ -106,11 +119,11 @@ class FactTable:
             return fact.value * _split_factor(splits, fact.filed, as_of)
         return fact.value
 
-    def _annual_facts(self, tag: str, as_of: date) -> dict[date, Fact]:
+    def _annual_facts(self, tag: str, as_of: date, unit: str) -> dict[date, Fact]:
         """Latest-filed visible 10-K value per fiscal period end."""
         best: dict[date, Fact] = {}
         for f in self._by_tag.get(tag, ()):
-            if f.filed >= as_of or not f.form.startswith("10-K"):
+            if f.unit != unit or f.filed >= as_of or not f.form.startswith("10-K"):
                 continue
             if f.start is not None and not ANNUAL_DAYS[0] <= (f.end - f.start).days <= ANNUAL_DAYS[1]:
                 continue
@@ -119,25 +132,31 @@ class FactTable:
                 best[f.end] = f
         return best
 
+    def _annual_merged(self, field: str, as_of: date) -> dict[date, Fact]:
+        """Per fiscal period end, the visible annual fact of the highest-priority tag."""
+        merged: dict[date, Fact] = {}
+        for tag in TAGS[field]:
+            for end, fact in self._annual_facts(tag, as_of, unit_for(field)).items():
+                merged.setdefault(end, fact)
+        return merged
+
     def _annual_points(self, field: str, as_of: date,
                        splits: pd.Series | None = None) -> list[tuple[date, float]]:
-        for tag in TAGS[field]:
-            facts = self._annual_facts(tag, as_of)
-            if facts:
-                return [(end, self._adjust(field, facts[end], as_of, splits)) for end in sorted(facts)]
-        return []
+        merged = self._annual_merged(field, as_of)
+        return [(end, self._adjust(field, merged[end], as_of, splits)) for end in sorted(merged)]
 
-    def _latest_instant(self, tag: str, as_of: date) -> Fact | None:
+    def _latest_instant(self, tag: str, as_of: date, unit: str) -> Fact | None:
         best: Fact | None = None
         for f in self._by_tag.get(tag, ()):
-            if f.start is None and f.filed < as_of and f.form.startswith(("10-K", "10-Q")):
+            if (f.unit == unit and f.start is None and f.filed < as_of
+                    and f.form.startswith(("10-K", "10-Q"))):
                 if best is None or (f.end, f.filed) > (best.end, best.filed):
                     best = f
         return best
 
     def instant_tag(self, tag: str, as_of: date) -> float | None:
-        """Latest visible balance-sheet value of one specific tag."""
-        best = self._latest_instant(tag, as_of)
+        """Latest visible balance-sheet value (USD) of one specific tag."""
+        best = self._latest_instant(tag, as_of, USD)
         return None if best is None else best.value
 
     # ---- public queries ----
@@ -147,34 +166,56 @@ class FactTable:
         return [v for _, v in self._annual_points(field, as_of, splits)[-MAX_ANNUAL_POINTS:]]
 
     def instant(self, field: str, as_of: date, splits: pd.Series | None = None) -> float | None:
-        """Latest visible point-in-time (balance sheet / cover page) value."""
+        """Latest visible point-in-time value; the tag with the newest period end wins,
+        ties go to the higher-priority tag."""
+        best: Fact | None = None
         for tag in TAGS[field]:
-            best = self._latest_instant(tag, as_of)
-            if best is not None:
-                return self._adjust(field, best, as_of, splits)
-        return None
+            f = self._latest_instant(tag, as_of, unit_for(field))
+            if f is not None and (best is None or f.end > best.end):
+                best = f
+        return None if best is None else self._adjust(field, best, as_of, splits)
+
+    def shares_outstanding(self, as_of: date, splits: pd.Series | None = None) -> float | None:
+        """Latest visible diluted weighted-average share count (total across classes, 10-K or
+        10-Q); else the cover-page counts of the latest filing, summed over share classes."""
+        wavg_tag, dei_tag = TAGS["shares"]
+        best: Fact | None = None
+        for f in self._by_tag.get(wavg_tag, ()):
+            if (f.unit == SHARES and f.start is not None and f.filed < as_of
+                    and f.form.startswith(("10-K", "10-Q"))):
+                if best is None or (f.end, f.start, f.filed) > (best.end, best.start, best.filed):
+                    best = f
+        if best is not None:
+            return self._adjust("shares", best, as_of, splits)
+        cover = [f for f in self._by_tag.get(dei_tag, ())
+                 if f.unit == SHARES and f.start is None and f.filed < as_of
+                 and f.form.startswith(("10-K", "10-Q"))]
+        if not cover:
+            return None
+        end, filed = max((f.end, f.filed) for f in cover)
+        return sum(self._adjust("shares", f, as_of, splits)
+                   for f in cover if f.end == end and f.filed == filed)
 
     def ttm(self, field: str, as_of: date, splits: pd.Series | None = None) -> float | None:
         """Latest 10-K + current-year 10-Q YTD - prior-year same-period YTD; the latest
         annual value when no newer 10-Q (with its prior-year comparative) is visible."""
-        for tag in TAGS[field]:
-            annual = self._annual_facts(tag, as_of)
-            if not annual:
-                continue
-            fa = annual[max(annual)]
-            base = self._adjust(field, fa, as_of, splits)
-            ytd = self._latest_ytd(tag, fa.end, as_of)
-            prior = self._prior_ytd(tag, ytd, as_of) if ytd is not None else None
-            if ytd is None or prior is None:
-                return base
-            return (base + self._adjust(field, ytd, as_of, splits)
-                    - self._adjust(field, prior, as_of, splits))
-        return None
+        merged = self._annual_merged(field, as_of)
+        if not merged:
+            return None
+        fa = merged[max(merged)]
+        base = self._adjust(field, fa, as_of, splits)
+        unit = unit_for(field)
+        ytd = self._latest_ytd(fa.tag, fa.end, as_of, unit)
+        prior = self._prior_ytd(fa.tag, ytd, as_of, unit) if ytd is not None else None
+        if ytd is None or prior is None:
+            return base
+        return (base + self._adjust(field, ytd, as_of, splits)
+                - self._adjust(field, prior, as_of, splits))
 
-    def _latest_ytd(self, tag: str, annual_end: date, as_of: date) -> Fact | None:
+    def _latest_ytd(self, tag: str, annual_end: date, as_of: date, unit: str) -> Fact | None:
         best: Fact | None = None
         for f in self._by_tag.get(tag, ()):
-            if f.start is None or f.filed >= as_of or not f.form.startswith("10-Q"):
+            if f.unit != unit or f.start is None or f.filed >= as_of or not f.form.startswith("10-Q"):
                 continue
             if not 0 <= (f.start - annual_end).days <= YTD_START_SLACK_DAYS:
                 continue
@@ -184,11 +225,11 @@ class FactTable:
                 best = f
         return best
 
-    def _prior_ytd(self, tag: str, cur: Fact, as_of: date) -> Fact | None:
+    def _prior_ytd(self, tag: str, cur: Fact, as_of: date, unit: str) -> Fact | None:
         best: Fact | None = None
         best_key: tuple[int, date] | None = None
         for f in self._by_tag.get(tag, ()):
-            if f.start is None or f.filed >= as_of or not f.form.startswith("10-Q"):
+            if f.unit != unit or f.start is None or f.filed >= as_of or not f.form.startswith("10-Q"):
                 continue
             d_start = abs((cur.start - f.start).days - DAYS_PER_YEAR)
             d_end = abs((cur.end - f.end).days - DAYS_PER_YEAR)
@@ -201,14 +242,26 @@ class FactTable:
 
 
 def _total_debt(facts: FactTable, as_of: date) -> float:
-    lt = facts.instant_tag("LongTermDebt", as_of)
+    """LongTermDebt, else noncurrent + current, else DebtCurrent: whichever option has the
+    newest balance-sheet date (ties to the earlier option). Noncurrent and current parts
+    are only combined when they share that date."""
+    options: list[tuple[date, float]] = []
+    lt = facts._latest_instant("LongTermDebt", as_of, USD)
     if lt is not None:
-        return lt
-    noncurrent = facts.instant_tag("LongTermDebtNoncurrent", as_of)
-    current = facts.instant_tag("LongTermDebtCurrent", as_of)
-    if noncurrent is not None or current is not None:
-        return (noncurrent or 0.0) + (current or 0.0)
-    return facts.instant_tag("DebtCurrent", as_of) or 0.0
+        options.append((lt.end, lt.value))
+    parts = [f for f in (facts._latest_instant("LongTermDebtNoncurrent", as_of, USD),
+                         facts._latest_instant("LongTermDebtCurrent", as_of, USD)) if f is not None]
+    if parts:
+        end = max(f.end for f in parts)
+        options.append((end, sum(f.value for f in parts if f.end == end)))
+    dc = facts._latest_instant("DebtCurrent", as_of, USD)
+    if dc is not None:
+        options.append((dc.end, dc.value))
+    best: tuple[date, float] | None = None
+    for opt in options:
+        if best is None or opt[0] > best[0]:
+            best = opt
+    return 0.0 if best is None else best[1]
 
 
 def _tax_rate(facts: FactTable, as_of: date) -> float | None:
@@ -235,10 +288,7 @@ def build_snapshot(ticker: str, as_of: date, facts: FactTable, sic: int | None,
 
     shares = extras.get("shares")
     if shares is None:
-        shares = facts.instant("shares", as_of, splits)
-    if shares is None:
-        wavg = facts.annual("shares", as_of, splits)
-        shares = wavg[-1] if wavg else None
+        shares = facts.shares_outstanding(as_of, splits)
     if shares is None or shares <= 0:
         return None
 
