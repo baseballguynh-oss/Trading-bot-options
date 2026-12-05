@@ -71,13 +71,23 @@ def run(settings, store, p=None, seed=42, n=N_DAYS) -> BacktestResult:
 
 # ---- metrics --------------------------------------------------------------
 
+def _leg(ticker, first, entry, exit_, premium, qty, exit_price, reason, rolls=0, fees=0.0):
+    return {"ticker": ticker, "first_entry_date": first.isoformat(),
+            "entry_date": entry.isoformat(), "exit_date": exit_.isoformat(),
+            "entry_premium": premium, "qty": qty, "exit_price": exit_price,
+            "return_pct": exit_price / premium - 1,
+            "pnl": (exit_price - premium) * qty * 100, "fees": fees,
+            "exit_reason": reason, "rolls": rolls}
+
+
 def test_metrics_hand_example():
-    trades = pd.DataFrame({
-        "return_pct": [0.5, -0.5, 1.0, -0.2],
-        "exit_reason": ["target", "premium_stop", "target", "backtest_end"],
-        "days_held": [10, 20, 30, 40],
-        "rolls": [0, 0, 1, 0],
-    })
+    d0 = date(2024, 1, 1)
+    trades = pd.DataFrame([
+        _leg("A", d0, d0, d0 + timedelta(days=10), 1.0, 1, 1.5, "target"),
+        _leg("B", d0, d0, d0 + timedelta(days=20), 1.0, 1, 0.5, "premium_stop"),
+        _leg("C", d0, d0, d0 + timedelta(days=30), 1.0, 1, 2.0, "target"),
+        _leg("D", d0, d0, d0 + timedelta(days=40), 1.0, 1, 0.8, "backtest_end"),
+    ])
     idx = [date(2024, 1, 1), date(2024, 7, 1), date(2025, 1, 1), date(2026, 1, 1)]
     equity = pd.Series([100.0, 120.0, 90.0, 135.0], index=idx)
     m = compute_metrics(trades, equity)
@@ -91,12 +101,34 @@ def test_metrics_hand_example():
     assert m["cagr"] == pytest.approx(1.35 ** (1 / years) - 1)
     assert m["avg_days_held"] == pytest.approx(25.0)
     assert m["exits_by_reason"] == {"target": 2, "premium_stop": 1, "backtest_end": 1}
+    assert m["rolls"] == 0
+    assert m["roll_win_rate"] is None
+
+
+def test_metrics_rolled_chain_is_one_trade_net_of_fees():
+    first, roll_day, end = date(2024, 1, 1), date(2024, 6, 1), date(2024, 9, 1)
+    trades = pd.DataFrame([
+        # leg 1: 2 contracts at 2.00 sold at 1.50 on the roll (pnl -100, fees 2.60)
+        _leg("A", first, first, roll_day, 2.0, 2, 1.5, "roll", fees=2.6),
+        # leg 2: 3 contracts at 1.00 sold at 2.00 on target (pnl +300, fees 3.90)
+        _leg("A", first, roll_day, end, 1.0, 3, 2.0, "target", rolls=1, fees=3.9),
+        _leg("B", first, first, first + timedelta(days=10), 1.0, 1, 0.5, "premium_stop",
+             fees=1.3),
+    ])
+    m = compute_metrics(trades, pd.Series(dtype=float))
+    assert m["n_trades"] == 2
+    a = (200 - 6.5) / 700  # net pnl / premium paid across both legs
+    b = (-50 - 1.3) / 100
+    assert m["avg_return"] == pytest.approx((a + b) / 2)
+    assert m["win_rate"] == pytest.approx(0.5)
+    assert m["avg_days_held"] == pytest.approx(((end - first).days + 10) / 2)
+    assert m["exits_by_reason"] == {"target": 1, "premium_stop": 1}
     assert m["rolls"] == 1
     assert m["roll_win_rate"] == pytest.approx(1.0)
 
 
 def test_metrics_empty():
-    m = compute_metrics(pd.DataFrame(columns=["return_pct"]), pd.Series(dtype=float))
+    m = compute_metrics(pd.DataFrame(), pd.Series(dtype=float))
     assert m["n_trades"] == 0 and m["exits_by_reason"] == {} and m["rolls"] == 0
     assert m["roll_win_rate"] is None
 
@@ -157,3 +189,46 @@ def test_engine_deterministic(settings):
         a.close()
         b.close()
     assert m1 == m2
+
+
+def test_requires_fresh_store(settings, store):
+    run(settings, store, n=3)  # leaves a closed trade behind
+    with pytest.raises(ValueError, match="fresh store"):
+        run(settings, store, n=3)
+
+
+def test_requires_store_without_open_positions(settings, store):
+    from valbot.exits import OpenPosition
+    from valbot.options.chain import OptionContract
+    d = _days(1)[0]
+    store.open_position(OpenPosition(None, "P", "Industrials",
+                                     OptionContract("P", date(2026, 1, 16), 100.0),
+                                     1, 5.0, 100.0, d, d, 0))
+    with pytest.raises(ValueError, match="fresh store"):
+        run(settings, store, n=3)
+
+
+class NoFinalQuote(FakeProvider):
+    """Close quotes vanish on `last` (e.g. a halt); opens still quote."""
+
+    def __init__(self, *a, last, **kw):
+        super().__init__(*a, **kw)
+        self.last = last
+
+    def quote(self, contract, as_of):
+        return None if as_of == self.last else super().quote(contract, as_of)
+
+
+def test_end_without_quote_closes_at_last_mark(settings, store):
+    days = _days(5)
+    snaps, closes, opens = market()
+    p = NoFinalQuote(START, settings.backtest, snaps=snaps, closes=closes, opens=opens,
+                     last=days[-1])
+    res = run(settings, store, p=p, n=5)
+    assert store.open_positions() == []
+    (t,) = res.trades.itertuples()
+    assert t.exit_reason == "backtest_end" and "last mark" in t.exit_text
+    assert t.exit_date == days[-1].isoformat()
+    pos = store.get_position(t.id)
+    # the last mark seen is the final day's open quote (used at the open execution)
+    assert t.exit_price == pytest.approx(p.open_quote(pos.contract, days[-1]).mid)

@@ -22,7 +22,13 @@ from valbot.config import Settings
 from valbot.options.chain import OptionContract, OptionQuote
 from valbot.orders import OrderIntent
 from valbot.store import Store
-from valbot.strategy import Calibration, execute, manage_positions, run_decisions
+from valbot.strategy import (
+    CONTRACT_MULTIPLIER,
+    Calibration,
+    execute,
+    manage_positions,
+    run_decisions,
+)
 
 MARKET_TICKER = "SPY"
 END_REASON = "backtest_end"
@@ -95,6 +101,9 @@ def run_backtest(provider, settings: Settings, calib: Calibration, start: date, 
     days = trading_days(provider, start, end)
     if not days:
         raise ValueError(f"no trading days ({MARKET_TICKER} closes) in {start}..{end}")
+    if store.open_positions() or not store.closed_trades().empty:
+        raise ValueError("run_backtest needs a fresh store: positions and trades are not "
+                         "scoped to a run, so leftovers would mix into this run's results")
     bt = settings.backtest
     run_id = store.start_run("backtest", "backtest", False,
                              f"backtest {start}..{end} seed {seed}", as_of=start)
@@ -133,7 +142,7 @@ def run_backtest(provider, settings: Settings, calib: Calibration, start: date, 
     acct = broker.account()
     store.save_equity(days[-1], acct.equity, open_equity)  # after the closing sales
 
-    trades = _trades(store)
+    trades = _trades(store, bt.fee_per_contract)
     equity = store.equity_curve()
     equity = equity[[start <= d <= end for d in equity.index]]
     return BacktestResult(run_id, compute_metrics(trades, equity), trades, equity)
@@ -157,21 +166,54 @@ def _close_all(day: date, provider, broker: SimBroker, store: Store, settings: S
                              f"{END_REASON}: no fill, closed at last mark")
 
 
-def _trades(store: Store) -> pd.DataFrame:
+def _trades(store: Store, fee_per_contract: float) -> pd.DataFrame:
+    """Closed position legs with a reason category, calendar days held and the
+    commissions of the leg (one fee per contract on the buy and on the sell)."""
     t = store.closed_trades().rename(columns={"reason": "exit_text"})
     t["exit_reason"] = [exit_category(r or "") for r in t["exit_text"]]
     held = pd.to_datetime(t["exit_date"]) - pd.to_datetime(t["entry_date"])
     t["days_held"] = held.dt.days
+    t["fees"] = fee_per_contract * t["qty"] * 2
     return t
 
 
+def chains(trades: pd.DataFrame) -> pd.DataFrame:
+    """One row per trade: a position and its roll legs, keyed by (ticker,
+    first_entry_date). return = net pnl (after fees) / premium paid over all legs;
+    days_held = first entry to final exit; exit_reason = the final leg's."""
+    cols = ["ticker", "first_entry_date", "exit_date", "net_pnl", "premium_paid",
+            "return_pct", "days_held", "exit_reason", "rolled"]
+    if trades.empty:
+        return pd.DataFrame(columns=cols)
+    t = trades.copy()
+    fees = t["fees"] if "fees" in t else 0.0
+    t["_net"] = t["pnl"].astype(float) - fees
+    t["_paid"] = t["entry_premium"].astype(float) * t["qty"] * CONTRACT_MULTIPLIER
+    t["_rolled"] = t["rolls"] > 0 if "rolls" in t else False
+    t["_order"] = range(len(t))
+    rows = []
+    for (ticker, first), g in t.groupby(["ticker", "first_entry_date"], sort=False):
+        last = g.sort_values(["exit_date", "_order"]).iloc[-1]
+        net, paid = float(g["_net"].sum()), float(g["_paid"].sum())
+        rows.append({
+            "ticker": ticker, "first_entry_date": first, "exit_date": last["exit_date"],
+            "net_pnl": net, "premium_paid": paid, "return_pct": net / paid,
+            "days_held": (pd.Timestamp(last["exit_date"]) - pd.Timestamp(first)).days,
+            "exit_reason": last["exit_reason"], "rolled": bool(g["_rolled"].any()),
+        })
+    return pd.DataFrame(rows, columns=cols)
+
+
 def compute_metrics(trades: pd.DataFrame, equity: pd.Series) -> dict:
-    """Per-trade and equity-curve statistics. Each closed position (a roll's old and
-    new legs separately) is one trade; `rolls` counts legs opened by a roll and
-    `roll_win_rate` is the share of those with a positive return."""
-    r = trades["return_pct"].astype(float) if len(trades) else pd.Series(dtype=float)
-    n = len(r)
-    rolled = trades[trades["rolls"] > 0] if n and "rolls" in trades else trades.iloc[0:0]
+    """Per-trade and equity-curve statistics (ruling R13). `trades` holds closed legs
+    (columns ticker, first_entry_date, exit_date, entry_premium, qty, pnl, exit_reason,
+    rolls, optional fees); legs are grouped into chains by `chains`, and each chain
+    is one trade. `rolls` = chains with a roll; `roll_win_rate` = share of those with
+    net pnl > 0."""
+    c = chains(trades)
+    n = len(c)
+    r = c["return_pct"].astype(float)
+    rolled = c[c["rolled"]]
     eq = equity.astype(float)
     total = cagr = max_dd = None
     if len(eq) >= 2:
@@ -180,7 +222,6 @@ def compute_metrics(trades: pd.DataFrame, equity: pd.Series) -> dict:
         cagr = float((eq.iloc[-1] / eq.iloc[0]) ** (1 / years) - 1) if years > 0 else None
     if len(eq):
         max_dd = float((1 - eq / eq.cummax()).max())
-    reasons = trades["exit_reason"].value_counts() if n and "exit_reason" in trades else {}
     return {
         "n_trades": n,
         "win_rate": float((r > 0).mean()) if n else None,
@@ -189,9 +230,8 @@ def compute_metrics(trades: pd.DataFrame, equity: pd.Series) -> dict:
         "total_return": total,
         "cagr": cagr,
         "max_drawdown": max_dd,
-        "avg_days_held": float(trades["days_held"].mean())
-        if n and "days_held" in trades else None,
-        "exits_by_reason": {str(k): int(v) for k, v in dict(reasons).items()},
+        "avg_days_held": float(c["days_held"].mean()) if n else None,
+        "exits_by_reason": {str(k): int(v) for k, v in c["exit_reason"].value_counts().items()},
         "rolls": len(rolled),
-        "roll_win_rate": float((rolled["return_pct"] > 0).mean()) if len(rolled) else None,
+        "roll_win_rate": float((rolled["net_pnl"] > 0).mean()) if len(rolled) else None,
     }
