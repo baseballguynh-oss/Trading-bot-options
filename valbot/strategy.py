@@ -1,0 +1,374 @@
+"""Daily strategy step (spec §5, §9-§11): value the universe once, manage open
+positions, scan for entries, and execute pending intents.
+
+No network calls of its own and no clock reads: the provider, store, broker and date
+are passed in, so the backtest runs exactly this code."""
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+
+import numpy as np
+
+from valbot.broker.base import Account, Broker, limit_price
+from valbot.config import Settings
+from valbot.consensus import (
+    Consensus,
+    ConsensusFailure,
+    GateResult,
+    build_consensus,
+    trade_gate,
+)
+from valbot.data.base import DataProvider
+from valbot.exits import OpenPosition, decide_exit
+from valbot.options.chain import OptionContract, OptionQuote
+from valbot.orders import Fill, OrderIntent
+from valbot.risk import PortfolioState, PositionView
+from valbot.store import Store
+from valbot.strategy_entries import MarketStats, select_contract
+from valbot.valuation.analyst import AnalystCheck, analyst_check
+from valbot.valuation.comparables import PeerTable
+from valbot.valuation.inputs import CompanySnapshot
+from valbot.valuation.registry import ValuationRun, run_all_models
+from valbot.valuation.wacc import Rates, compute_rates
+
+DEFAULT_DTE_MULTIPLIER = 1.75
+GATE_BLOCK_REASON = "backtest gate not passed"
+KILL_REASON = "kill switch active"
+CONTRACT_MULTIPLIER = 100
+
+
+# ---- calibration ------------------------------------------------------------
+
+class CalibrationError(Exception):
+    pass
+
+
+@dataclass
+class Calibration:
+    multipliers: dict[str, float]
+    kappa: dict[str, float]
+    dte_multiplier: float
+    gate_passed: bool
+    meta: dict = field(default_factory=dict)
+
+    @classmethod
+    def default(cls) -> Calibration:
+        """Every model multiplier 1.0 (an empty map), default kappa, gate not passed."""
+        return cls({}, {}, DEFAULT_DTE_MULTIPLIER, False, {})
+
+    @classmethod
+    def load(cls, path: Path | str) -> Calibration:
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise CalibrationError(f"{path}: invalid JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise CalibrationError(f"{path}: top level must be an object")
+
+        def num_map(key: str) -> dict[str, float]:
+            m = data.get(key, {})
+            if not isinstance(m, dict) or not all(
+                    isinstance(v, (int, float)) and not isinstance(v, bool) for v in m.values()):
+                raise CalibrationError(f"{path}: {key} must map names to numbers")
+            return {str(k): float(v) for k, v in m.items()}
+
+        dte = data.get("dte_multiplier", DEFAULT_DTE_MULTIPLIER)
+        gate = data.get("gate_passed", False)
+        meta = data.get("meta", {})
+        if not isinstance(dte, (int, float)) or isinstance(dte, bool) or dte <= 0:
+            raise CalibrationError(f"{path}: dte_multiplier must be a positive number")
+        if not isinstance(gate, bool):
+            raise CalibrationError(f"{path}: gate_passed must be true or false")
+        if not isinstance(meta, dict):
+            raise CalibrationError(f"{path}: meta must be an object")
+        return cls(num_map("multipliers"), num_map("kappa"), float(dte), gate, meta)
+
+
+# ---- valuation ----------------------------------------------------------------
+
+@dataclass
+class TickerValuation:
+    snap: CompanySnapshot
+    rates: Rates
+    run: ValuationRun
+    consensus: Consensus | ConsensusFailure
+    gate: GateResult | None
+    analyst: AnalystCheck | None
+
+
+def _error(store: Store, run_id, as_of: date, ticker: str, stage: str, exc: Exception) -> None:
+    store.save_decision(run_id, as_of, ticker, "error", f"{stage} failed: "
+                        f"{type(exc).__name__}: {exc}", {"stage": stage})
+
+
+def value_universe(as_of: date, provider: DataProvider, store: Store, settings: Settings,
+                   calib: Calibration, run_id: int | None) -> dict[str, TickerValuation]:
+    """Value every ticker once. A failure for one ticker is recorded and skipped."""
+    snaps: dict[str, CompanySnapshot] = {}
+    for t in provider.universe(as_of):
+        try:
+            snap = provider.snapshot(t, as_of)
+        except Exception as exc:
+            _error(store, run_id, as_of, t, "snapshot", exc)
+            continue
+        if snap is None:
+            store.save_decision(run_id, as_of, t, "skip", f"no snapshot data as of {as_of}", {})
+            continue
+        snaps[t] = snap
+
+    peers = PeerTable.from_snapshots(snaps.values(), settings.valuation)
+    out: dict[str, TickerValuation] = {}
+    for t, snap in snaps.items():
+        try:
+            rates = compute_rates(snap, settings.valuation)
+            medians, group = peers.medians_for(snap)
+            run = run_all_models(snap, rates, medians, group, settings.valuation)
+            c = build_consensus(snap, run, settings.consensus, calib.multipliers)
+            ok = isinstance(c, Consensus)
+            gate = trade_gate(snap.price, c, settings.consensus) if ok else None
+            analyst = analyst_check(snap, c.consensus if ok else None, settings.consensus)
+            store.save_valuations(run_id, as_of, t, run.results)
+            store.save_consensus(run_id, as_of, t, snap.price, c, gate)
+        except Exception as exc:
+            _error(store, run_id, as_of, t, "valuation", exc)
+            continue
+        out[t] = TickerValuation(snap, rates, run, c, gate, analyst)
+    return out
+
+
+def _portfolio(positions: list[OpenPosition], account: Account) -> PortfolioState:
+    views = [PositionView(p.ticker, p.sector, p.entry_premium * p.qty * CONTRACT_MULTIPLIER)
+             for p in positions]
+    open_eq = account.open_equity if account.open_equity is not None else account.equity
+    return PortfolioState(account.equity, open_eq, views)
+
+
+def _stats(provider: DataProvider, as_of: date,
+           valuations: dict[str, TickerValuation]) -> MarketStats:
+    return MarketStats(provider, as_of, {t: v.snap.sector for t, v in valuations.items()})
+
+
+def _save(store: Store, intent: OrderIntent) -> OrderIntent:
+    intent.id = store.save_intent(intent.as_of, intent)
+    return intent
+
+
+# ---- entries ------------------------------------------------------------------
+
+def scan(as_of: date, provider: DataProvider, store: Store, settings: Settings,
+         calib: Calibration, rng: np.random.Generator, account: Account,
+         valuations: dict[str, TickerValuation] | None = None, kill: bool = False,
+         run_id: int | None = None) -> list[OrderIntent]:
+    """Entry intents for gate passers. Writes one decision row per valued ticker."""
+    if valuations is None:
+        valuations = value_universe(as_of, provider, store, settings, calib, run_id)
+    positions = store.open_positions()
+    held = {p.ticker for p in positions}
+    state = _portfolio(positions, account)
+    stats = _stats(provider, as_of, valuations)
+    intents: list[OrderIntent] = []
+    for t in sorted(valuations):
+        tv = valuations[t]
+        c, gate = tv.consensus, tv.gate
+        base = {"analyst": tv.analyst.reason if tv.analyst else None}
+        if t in held:
+            store.save_decision(run_id, as_of, t, "skip",
+                                f"already hold a position in {t}; managed by exit rules", base)
+            continue
+        if not isinstance(c, Consensus) or gate is None:
+            why = c.reason if isinstance(c, ConsensusFailure) else "no consensus"
+            store.save_decision(run_id, as_of, t, "skip", f"consensus N/A: {why}", base)
+            continue
+        if not gate.passed:
+            store.save_decision(run_id, as_of, t, "skip", f"trade gate failed: {gate.reason}",
+                                base)
+            continue
+        try:
+            pick = select_contract(
+                as_of, t, tv.snap.sector, tv.snap.price, c, gate.margin_of_safety, provider,
+                store, settings, calib, rng, account, state, stats,
+                max_dte=settings.exits.max_hold_days, kill=kill)
+        except Exception as exc:
+            _error(store, run_id, as_of, t, "entry selection", exc)
+            continue
+        details = {**base, **pick.details}
+        if pick.quote is None:
+            action = "blocked" if pick.blocked else "skip"
+            reason = KILL_REASON if pick.blocked and kill else pick.reason
+            store.save_decision(run_id, as_of, t, action, reason, details)
+            continue
+        reason = (f"buy {pick.qty} {pick.quote.contract.symbol} limit {pick.limit:.2f}: "
+                  f"{gate.reason}; {pick.reason}")
+        intents.append(_save(store, OrderIntent(as_of, t, "buy", pick.quote.contract,
+                                                pick.qty, pick.limit, reason, "entry")))
+        state.positions.append(PositionView(t, tv.snap.sector, pick.cost))
+        store.save_decision(run_id, as_of, t, "buy", reason, details)
+    return intents
+
+
+# ---- exits and rolls ----------------------------------------------------------
+
+def manage_positions(as_of: date, provider: DataProvider, store: Store, settings: Settings,
+                     calib: Calibration, rng: np.random.Generator, account: Account,
+                     valuations: dict[str, TickerValuation] | None = None,
+                     flatten: bool = False, run_id: int | None = None) -> list[OrderIntent]:
+    """Apply decide_exit to each open position; a roll yields roll_out + roll_in."""
+    positions = store.open_positions()
+    if not positions:
+        return []
+    if valuations is None:
+        valuations = value_universe(as_of, provider, store, settings, calib, run_id)
+    state = _portfolio(positions, account)
+    stats = _stats(provider, as_of, valuations)
+    intents: list[OrderIntent] = []
+    for pos in positions:
+        try:
+            intents += _manage_one(pos, as_of, provider, store, settings, calib, rng, account,
+                                   valuations, state, stats, flatten, run_id)
+        except Exception as exc:
+            _error(store, run_id, as_of, pos.ticker, "position management", exc)
+    return intents
+
+
+def _manage_one(pos, as_of, provider, store, settings, calib, rng, account, valuations,
+                state, stats, flatten, run_id) -> list[OrderIntent]:
+    t = pos.ticker
+    spot = provider.spot(t, as_of)
+    quote = provider.quote(pos.contract, as_of)
+    mid = quote.mid if quote is not None else None
+    tv = valuations.get(t)
+    c = tv.consensus if tv is not None and isinstance(tv.consensus, Consensus) else None
+    gate_ok = bool(tv is not None and tv.gate is not None and tv.gate.passed)
+    dec = decide_exit(pos, as_of, spot, mid, c.consensus if c else None, gate_ok, flatten,
+                      settings.exits, min_new_dte=settings.options.min_dte)
+    details = {"position_id": pos.id, "symbol": pos.contract.symbol, "spot": spot, "mid": mid,
+               "consensus": c.consensus if c else None, "sector": pos.sector,
+               "dte": (pos.contract.expiry - as_of).days, "rolls": pos.rolls}
+    if dec.action == "hold":
+        store.save_decision(run_id, as_of, t, "hold", dec.reason, details)
+        return []
+
+    # Placeholder limit when unquoted (flatten); execute re-quotes before submitting.
+    sell_limit = limit_price(quote, "sell", settings.options) if quote is not None else 0.0
+
+    def sell(kind: str, reason: str) -> OrderIntent:
+        return _save(store, OrderIntent(as_of, t, "sell", pos.contract, pos.qty, sell_limit,
+                                        reason, kind, position_id=pos.id))
+
+    if dec.action == "sell":
+        store.save_decision(run_id, as_of, t, "sell", dec.reason, details)
+        return [sell("exit", dec.reason)]
+
+    held_days = (as_of - pos.first_entry_date).days
+    pick = select_contract(
+        as_of, t, pos.sector, spot, c, tv.gate.margin_of_safety, provider, store, settings,
+        calib, rng, account, state, stats,
+        max_dte=settings.exits.max_hold_days - held_days, is_roll=True)
+    details["roll"] = pick.details
+    if pick.quote is None:
+        reason = f"roll not possible: {pick.reason}"
+        store.save_decision(run_id, as_of, t, "sell", reason, details)
+        return [sell("exit", reason)]
+    new = pick.quote.contract
+    reason = f"{dec.reason}; roll to {pick.qty} {new.symbol} limit {pick.limit:.2f}"
+    out = sell("roll_out", reason)
+    roll_in = _save(store, OrderIntent(as_of, t, "buy", new, pick.qty, pick.limit, reason,
+                                       "roll_in", position_id=pos.id))
+    state.positions = [v for v in state.positions if v.ticker != t]
+    state.positions.append(PositionView(t, pos.sector, pick.cost))
+    store.save_decision(run_id, as_of, t, "roll", reason, details)
+    return [out, roll_in]
+
+
+def run_decisions(as_of: date, provider: DataProvider, store: Store, settings: Settings,
+                  calib: Calibration, rng: np.random.Generator, account: Account, kill: bool,
+                  flatten: bool = False, run_id: int | None = None) -> list[OrderIntent]:
+    """One valuation pass, then exits/rolls, then entries."""
+    vals = value_universe(as_of, provider, store, settings, calib, run_id)
+    out = manage_positions(as_of, provider, store, settings, calib, rng, account,
+                           valuations=vals, flatten=flatten, run_id=run_id)
+    return out + scan(as_of, provider, store, settings, calib, rng, account,
+                      valuations=vals, kill=kill, run_id=run_id)
+
+
+# ---- execution ----------------------------------------------------------------
+
+def execute(as_of: date, provider: DataProvider, broker: Broker, store: Store,
+            settings: Settings, allow_orders: bool,
+            quote_fn: Callable[[OptionContract, date], OptionQuote | None] | None = None,
+            kill: bool = False, flatten: bool = False) -> list[Fill]:
+    """Submit the day's pending intents (sells first) and apply the resulting fills.
+
+    Only intents still 'pending' are processed, so a rerun never resubmits. Unfilled
+    orders are left open; the caller cancels them at day end."""
+    quote_fn = quote_fn or provider.quote
+    pending = sorted(store.pending_intents(as_of), key=lambda i: i.side != "sell")
+    submitted: dict[int, OrderIntent] = {}
+
+    def refuse(it: OrderIntent, status: str, reason: str) -> None:
+        store.mark_intent(it.id, status)
+        store.save_decision(None, as_of, it.ticker, status, reason,
+                            {"intent_id": it.id, "kind": it.kind, "side": it.side})
+
+    for it in pending:
+        if not allow_orders:
+            refuse(it, "blocked", GATE_BLOCK_REASON)
+        elif kill and not flatten:
+            refuse(it, "blocked", KILL_REASON)
+        elif flatten and it.side == "buy":
+            refuse(it, "blocked", f"{KILL_REASON}: flatten submits sells only")
+        elif (q := quote_fn(it.contract, as_of)) is None:
+            refuse(it, "cancelled", "no quote at execution")
+        else:
+            it.limit_price = limit_price(q, it.side, settings.options)
+            store.mark_intent(it.id, "submitted", broker.submit(it))
+            submitted[it.id] = it
+    fills = broker.poll_fills()
+    apply_fills(fills, store, as_of, submitted, provider)
+    return fills
+
+
+def _entry_spot(provider: DataProvider, ticker: str, as_of: date) -> tuple[float, str | None]:
+    """(spot, sector) for a newly opened position, tolerating missing data."""
+    spot = provider.spot(ticker, as_of)
+    try:
+        snap = provider.snapshot(ticker, as_of)
+    except Exception:
+        snap = None
+    if spot is None and snap is not None:
+        spot = snap.price
+    return (math.nan if spot is None else spot), (snap.sector if snap else None)
+
+
+def apply_fills(fills: list[Fill], store: Store, as_of: date,
+                intents_by_id: dict[int, OrderIntent], provider: DataProvider) -> None:
+    """Record fills and update positions with the filled quantity only."""
+    filled: dict[int, int] = {}
+    for f in fills:
+        store.record_fill(f.intent_id, f.filled_qty, f.price, as_of)
+        it = intents_by_id.get(f.intent_id)
+        if it is None or f.filled_qty <= 0:
+            continue
+        filled[it.id] = filled.get(it.id, 0) + f.filled_qty
+        store.mark_intent(it.id, "filled" if filled[it.id] >= it.qty else "partial")
+        if it.side == "buy":
+            old = store.get_position(it.position_id) if it.kind == "roll_in" \
+                and it.position_id is not None else None
+            spot, sector = _entry_spot(provider, it.ticker, as_of)
+            store.open_position(OpenPosition(
+                None, it.ticker, old.sector if old else (sector or "Unknown"), it.contract,
+                f.filled_qty, f.price, spot, as_of,
+                old.first_entry_date if old else as_of, old.rolls + 1 if old else 0))
+            continue
+        pos = next((p for p in store.open_positions() if p.id == it.position_id), None)
+        if pos is None:
+            continue
+        if f.filled_qty < pos.qty:
+            store.reduce_position_qty(pos.id, f.filled_qty)
+        else:
+            store.close_position(pos.id, as_of, f.price, it.reason)

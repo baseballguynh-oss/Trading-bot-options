@@ -181,17 +181,41 @@ class Store:
              reason, position_id))
         self.conn.commit()
 
-    def open_positions(self) -> list[OpenPosition]:
-        rows = self.conn.execute(
-            "SELECT * FROM positions WHERE status='open' ORDER BY id").fetchall()
-        return [OpenPosition(
+    def reduce_position_qty(self, position_id: int, qty: int) -> int:
+        """Partial close: subtract `qty` contracts from an open position and return the
+        remaining quantity. Use close_position for a full close."""
+        row = self.conn.execute(
+            "SELECT qty FROM positions WHERE id=? AND status='open'", (position_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"no open position {position_id}")
+        if qty <= 0 or qty >= row["qty"]:
+            raise ValueError(f"reduce by {qty} must be between 1 and {row['qty'] - 1}")
+        remaining = row["qty"] - qty
+        self.conn.execute("UPDATE positions SET qty=? WHERE id=?", (remaining, position_id))
+        self.conn.commit()
+        return remaining
+
+    @staticmethod
+    def _position(r: sqlite3.Row) -> OpenPosition:
+        return OpenPosition(
             id=r["id"], ticker=r["ticker"], sector=r["sector"],
             contract=OptionContract(r["underlying"], date.fromisoformat(r["expiry"]),
                                     r["strike"], r["right"]),
             qty=r["qty"], entry_premium=r["entry_premium"], entry_spot=r["entry_spot"],
             entry_date=date.fromisoformat(r["entry_date"]),
             first_entry_date=date.fromisoformat(r["first_entry_date"]),
-            rolls=r["rolls"]) for r in rows]
+            rolls=r["rolls"])
+
+    def open_positions(self) -> list[OpenPosition]:
+        rows = self.conn.execute(
+            "SELECT * FROM positions WHERE status='open' ORDER BY id").fetchall()
+        return [self._position(r) for r in rows]
+
+    def get_position(self, position_id: int) -> OpenPosition | None:
+        """The position with this id, open or closed."""
+        row = self.conn.execute(
+            "SELECT * FROM positions WHERE id=?", (position_id,)).fetchone()
+        return None if row is None else self._position(row)
 
     def closed_trades(self) -> pd.DataFrame:
         return self._df(

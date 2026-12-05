@@ -1,6 +1,6 @@
 .env
-data/
-reports/
+/data/
+/reports/
 calibration.json
 __pycache__/
 *.egg-info/

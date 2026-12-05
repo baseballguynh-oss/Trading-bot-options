@@ -126,3 +126,25 @@ def test_file_store(tmp_path):
     s2 = Store(p)
     assert len(s2.open_positions()) == 1
     s2.close()
+
+
+def test_get_position_open_and_closed(store):
+    pid = store.open_position(_pos())
+    assert store.get_position(pid).qty == 2
+    store.close_position(pid, date(2026, 12, 20), 7.5, "target")
+    closed = store.get_position(pid)
+    assert closed is not None and closed.id == pid and closed.contract == C
+    assert store.get_position(999) is None
+
+
+def test_reduce_position_qty(store):
+    pid = store.open_position(OpenPosition(None, "ACME", "Tech", C, 5, 5.0, 90.0, D, D, 0))
+    assert store.reduce_position_qty(pid, 2) == 3
+    assert store.open_positions()[0].qty == 3
+    with pytest.raises(ValueError):
+        store.reduce_position_qty(pid, 3)  # would reach 0: use close_position
+    with pytest.raises(ValueError):
+        store.reduce_position_qty(pid, 0)
+    store.close_position(pid, date(2026, 12, 20), 7.5, "target")
+    with pytest.raises(KeyError):
+        store.reduce_position_qty(pid, 1)

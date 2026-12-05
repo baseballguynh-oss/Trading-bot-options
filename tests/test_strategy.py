@@ -1,0 +1,374 @@
+import json
+from datetime import date
+
+import numpy as np
+import pytest
+
+from tests.fakes import FakeProvider
+from valbot.broker.base import Account
+from valbot.broker.sim_broker import SimBroker
+from valbot.config import load_settings
+from valbot.exits import OpenPosition
+from valbot.options.chain import OptionContract
+from valbot.orders import OrderIntent
+from valbot.store import Store
+from valbot.strategy import (
+    Calibration,
+    CalibrationError,
+    execute,
+    manage_positions,
+    run_decisions,
+    scan,
+    value_universe,
+)
+
+AS_OF = date(2025, 3, 3)  # a Monday
+MARCH_EXPIRY = date(2025, 3, 21)  # third Friday, 18 DTE
+
+
+@pytest.fixture
+def settings():
+    s = load_settings(env={})
+    s.options.mc_paths = 500
+    return s
+
+
+@pytest.fixture
+def store():
+    s = Store(":memory:")
+    yield s
+    s.close()
+
+
+@pytest.fixture
+def provider(settings):
+    return FakeProvider(AS_OF, settings.backtest)
+
+
+def account():
+    return Account(equity=100_000.0, cash=100_000.0, open_equity=100_000.0)
+
+
+def rng():
+    return np.random.default_rng(7)
+
+
+def _decisions(store):
+    return store.decisions_for(AS_OF)
+
+
+# ---- calibration --------------------------------------------------------
+
+def test_calibration_default():
+    c = Calibration.default()
+    assert c.multipliers == {} and c.kappa == {}
+    assert c.dte_multiplier == 1.75 and c.gate_passed is False
+
+
+def test_calibration_load(tmp_path):
+    p = tmp_path / "calibration.json"
+    p.write_text(json.dumps({"multipliers": {"dcf": 1.5}, "kappa": {"*|*": 0.01},
+                             "dte_multiplier": 2.0, "gate_passed": True, "meta": {"x": 1}}))
+    c = Calibration.load(p)
+    assert c.multipliers == {"dcf": 1.5} and c.kappa == {"*|*": 0.01}
+    assert c.dte_multiplier == 2.0 and c.gate_passed is True and c.meta == {"x": 1}
+
+
+@pytest.mark.parametrize("text", ["{not json", "[1, 2]", '{"gate_passed": "yes"}',
+                                  '{"multipliers": {"dcf": "big"}}'])
+def test_calibration_load_malformed_raises(tmp_path, text):
+    p = tmp_path / "calibration.json"
+    p.write_text(text)
+    with pytest.raises(CalibrationError):
+        Calibration.load(p)
+
+
+# ---- scan ---------------------------------------------------------------
+
+def test_scan_creates_entry_with_reasons(provider, store, settings):
+    intents = scan(AS_OF, provider, store, settings, Calibration.default(), rng(), account())
+    assert [(i.ticker, i.side, i.kind) for i in intents] == [("CHEAP", "buy", "entry")]
+    it = intents[0]
+    assert it.id is not None and it.qty >= 1 and it.limit_price > 0
+    assert store.pending_intents(AS_OF)[0].id == it.id
+    dec = _decisions(store)
+    assert set(dec.ticker) == set(provider.universe(AS_OF))
+    assert (dec.reason.str.len() > 0).all()
+    buy = dec[dec.action == "buy"]
+    assert list(buy.ticker) == ["CHEAP"]
+    details = json.loads(buy.details.iloc[0])
+    for key in ("expiry", "strike", "filters", "sizing", "risk", "sector", "spot"):
+        assert key in details
+    assert len(details["strike"]["evals"]) >= 1
+    # every ticker has valuations and a consensus row; IV saved for the fetched chain
+    assert set(store.consensus_for(AS_OF).ticker) == set(provider.universe(AS_OF))
+    assert len(store.valuations_for(AS_OF, "P")) > 0
+    assert len(store.iv_history("CHEAP", AS_OF)) == 1
+
+
+def test_scan_survives_provider_exception(settings, store):
+    p = FakeProvider(AS_OF, settings.backtest, raise_on={"snapshot": {"Q"}})
+    intents = scan(AS_OF, p, store, settings, Calibration.default(), rng(), account())
+    dec = _decisions(store)
+    q = dec[dec.ticker == "Q"]
+    assert list(q.action) == ["error"] and "fake snapshot failure" in q.reason.iloc[0]
+    others = set(p.universe(AS_OF)) - {"Q"}
+    assert others <= set(dec.ticker)
+    assert set(store.consensus_for(AS_OF).ticker) == others
+    assert all(i.ticker != "Q" for i in intents)
+
+
+def test_scan_records_error_when_chain_fails(settings, store):
+    p = FakeProvider(AS_OF, settings.backtest, raise_on={"option_chain": {"CHEAP"}})
+    intents = scan(AS_OF, p, store, settings, Calibration.default(), rng(), account())
+    assert intents == []
+    dec = _decisions(store)
+    assert list(dec[dec.ticker == "CHEAP"].action) == ["error"]
+
+
+def test_scan_kill_blocks_entries(provider, store, settings):
+    intents = scan(AS_OF, provider, store, settings, Calibration.default(), rng(), account(),
+                   kill=True)
+    assert intents == [] and store.pending_intents(AS_OF) == []
+    dec = _decisions(store)
+    row = dec[dec.ticker == "CHEAP"]
+    assert list(row.action) == ["blocked"] and row.reason.iloc[0] == "kill switch active"
+
+
+def test_scan_skips_held_ticker(provider, store, settings):
+    store.open_position(_position("CHEAP", date(2025, 9, 19), 90.0))
+    intents = scan(AS_OF, provider, store, settings, Calibration.default(), rng(), account())
+    assert intents == []
+    dec = _decisions(store)
+    row = dec[dec.ticker == "CHEAP"]
+    assert list(row.action) == ["skip"] and "already hold" in row.reason.iloc[0]
+
+
+# ---- manage_positions ---------------------------------------------------
+
+def _position(ticker, expiry, strike, *, entry_premium=5.0, entry_spot=90.0,
+              first_entry=date(2024, 9, 3), rolls=0, sector="Industrials", qty=3):
+    return OpenPosition(None, ticker, sector, OptionContract(ticker, expiry, strike), qty,
+                        entry_premium, entry_spot, first_entry, first_entry, rolls)
+
+
+def test_manage_positions_target_sells(provider, store, settings):
+    # T trades at 138, above its ~120 consensus -> target reached.
+    pid = store.open_position(_position("T", date(2025, 8, 15), 125.0, entry_premium=1.0,
+                                         entry_spot=110.0))
+    intents = manage_positions(AS_OF, provider, store, settings, Calibration.default(), rng(),
+                               account())
+    assert [(i.ticker, i.side, i.kind, i.position_id, i.qty) for i in intents] == [
+        ("T", "sell", "exit", pid, 3)]
+    assert intents[0].reason.startswith("target reached")
+    assert intents[0].id is not None
+    dec = _decisions(store)
+    assert list(dec[dec.ticker == "T"].action) == ["sell"]
+
+
+def test_manage_positions_holds_without_quote(provider, store, settings):
+    store.open_position(_position("CHEAP", date(2025, 9, 19), 90.0))
+    provider.quote = lambda contract, as_of: None
+    intents = manage_positions(AS_OF, provider, store, settings, Calibration.default(), rng(),
+                               account())
+    assert intents == []
+    dec = _decisions(store)
+    assert list(dec[dec.ticker == "CHEAP"].action) == ["hold"]
+
+
+def test_manage_positions_roll_creates_two_intents(provider, store, settings):
+    pid = store.open_position(_position("CHEAP", MARCH_EXPIRY, 90.0))
+    intents = manage_positions(AS_OF, provider, store, settings, Calibration.default(), rng(),
+                               account())
+    assert [(i.side, i.kind) for i in intents] == [("sell", "roll_out"), ("buy", "roll_in")]
+    out, new = intents
+    assert out.contract.expiry == MARCH_EXPIRY and out.position_id == pid and out.qty == 3
+    assert new.position_id == pid and new.ticker == "CHEAP" and new.qty >= 1
+    # new expiry keeps total holding within max_hold_days of the first entry
+    assert (new.contract.expiry - date(2024, 9, 3)).days <= settings.exits.max_hold_days
+    assert new.contract.expiry > MARCH_EXPIRY
+    dec = _decisions(store)
+    assert list(dec[dec.ticker == "CHEAP"].action) == ["roll"]
+
+
+def test_manage_positions_roll_impossible_sells(provider, store, settings):
+    settings.options.min_ev = 50.0  # no strike can qualify
+    pid = store.open_position(_position("CHEAP", MARCH_EXPIRY, 90.0))
+    intents = manage_positions(AS_OF, provider, store, settings, Calibration.default(), rng(),
+                               account())
+    assert [(i.side, i.kind, i.position_id) for i in intents] == [("sell", "exit", pid)]
+    assert intents[0].reason.startswith("roll not possible: ")
+
+
+def test_run_decisions_values_once_and_manages_then_scans(provider, store, settings):
+    store.open_position(_position("T", date(2025, 8, 15), 125.0, entry_premium=1.0,
+                                  entry_spot=110.0))
+    intents = run_decisions(AS_OF, provider, store, settings, Calibration.default(), rng(),
+                            account(), kill=False, run_id=1)
+    assert [(i.ticker, i.kind) for i in intents] == [("T", "exit"), ("CHEAP", "entry")]
+    cons = store.consensus_for(AS_OF)
+    assert len(cons) == len(provider.universe(AS_OF))  # valued once
+
+
+def test_value_universe_returns_per_ticker(provider, store, settings):
+    vals = value_universe(AS_OF, provider, store, settings, Calibration.default(), run_id=None)
+    assert set(vals) == set(provider.universe(AS_OF))
+    assert vals["CHEAP"].gate is not None and vals["CHEAP"].gate.passed
+    assert not vals["P"].gate.passed
+
+
+# ---- execute ------------------------------------------------------------
+
+class CountingBroker:
+    def __init__(self, inner):
+        self.inner = inner
+        self.submitted: list[int] = []
+
+    def account(self):
+        return self.inner.account()
+
+    def submit(self, intent):
+        self.submitted.append(intent.id)
+        return self.inner.submit(intent)
+
+    def poll_fills(self):
+        return self.inner.poll_fills()
+
+    def cancel_open(self):
+        self.inner.cancel_open()
+
+
+def _broker(provider, settings, fill_ratio=None):
+    return CountingBroker(SimBroker(lambda c: provider.quote(c, AS_OF),
+                                    settings.backtest.fee_per_contract, 100_000.0,
+                                    fill_ratio_fn=fill_ratio))
+
+
+def _save(store, **kw):
+    base = dict(as_of=AS_OF, ticker="CHEAP", side="buy",
+                contract=OptionContract("CHEAP", date(2026, 1, 16), 90.0), qty=4,
+                limit_price=0.01, reason="cheap", kind="entry")
+    base.update(kw)
+    it = OrderIntent(**base)
+    it.id = store.save_intent(AS_OF, it)
+    return it
+
+
+def _status(store, intent_id):
+    return store.conn.execute("SELECT status FROM intents WHERE id=?",
+                              (intent_id,)).fetchone()["status"]
+
+
+def test_execute_is_idempotent_per_day(provider, store, settings):
+    it = _save(store)
+    broker = _broker(provider, settings)
+    fills1 = execute(AS_OF, provider, broker, store, settings, allow_orders=True)
+    fills2 = execute(AS_OF, provider, broker, store, settings, allow_orders=True)
+    assert broker.submitted == [it.id]
+    assert [(f.intent_id, f.filled_qty) for f in fills1] == [(it.id, 4)] and fills2 == []
+    assert _status(store, it.id) == "filled"
+    (pos,) = store.open_positions()
+    assert pos.ticker == "CHEAP" and pos.qty == 4 and pos.sector == "Industrials"
+    assert pos.entry_date == AS_OF and pos.first_entry_date == AS_OF and pos.rolls == 0
+    assert pos.entry_spot == pytest.approx(93.0)
+    # limit was recomputed from the fresh quote (mid + 25% of spread), not the stale 0.01
+    q = provider.quote(it.contract, AS_OF)
+    assert pos.entry_premium == pytest.approx(q.mid + 0.25 * (q.ask - q.bid))
+
+
+def test_rerun_decisions_same_day_creates_no_duplicate(provider, store, settings):
+    cal = Calibration.default()
+    a = run_decisions(AS_OF, provider, store, settings, cal, rng(), account(), kill=False)
+    b = run_decisions(AS_OF, provider, store, settings, cal, rng(), account(), kill=False)
+    assert [i.id for i in a] == [i.id for i in b]
+    assert len(store.pending_intents(AS_OF)) == 1
+
+
+def test_execute_blocked_without_gate(provider, store, settings):
+    it = _save(store)
+    broker = _broker(provider, settings)
+    assert execute(AS_OF, provider, broker, store, settings, allow_orders=False) == []
+    assert broker.submitted == []
+    assert _status(store, it.id) == "blocked"
+    dec = _decisions(store)
+    assert "backtest gate not passed" in list(dec.reason)
+
+
+def test_execute_kill_blocks_everything_and_flatten_sells_only(provider, store, settings):
+    pid = store.open_position(_position("T", date(2025, 8, 15), 125.0))
+    buy = _save(store)
+    sell = _save(store, ticker="T", side="sell", kind="exit", qty=3, position_id=pid,
+                 contract=OptionContract("T", date(2025, 8, 15), 125.0), reason="flatten")
+    broker = _broker(provider, settings)
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True, kill=True)
+    assert broker.submitted == []
+    assert _status(store, buy.id) == "blocked" and _status(store, sell.id) == "blocked"
+
+    store.mark_intent(buy.id, "pending")
+    store.mark_intent(sell.id, "pending")
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True, kill=True,
+            flatten=True)
+    assert broker.submitted == [sell.id]
+    assert _status(store, buy.id) == "blocked"
+    assert store.open_positions() == []
+
+
+def test_execute_no_quote_cancels(provider, store, settings):
+    it = _save(store)
+    broker = _broker(provider, settings)
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True,
+            quote_fn=lambda c, d: None)
+    assert broker.submitted == [] and _status(store, it.id) == "cancelled"
+    assert "no quote at execution" in list(_decisions(store).reason)
+
+
+def test_execute_sells_before_buys(provider, store, settings):
+    pid = store.open_position(_position("T", date(2025, 8, 15), 125.0))
+    buy = _save(store)
+    sell = _save(store, ticker="T", side="sell", kind="exit", qty=3, position_id=pid,
+                 contract=OptionContract("T", date(2025, 8, 15), 125.0), reason="target")
+    broker = _broker(provider, settings)
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True)
+    assert broker.submitted == [sell.id, buy.id]
+    closed = store.closed_trades()
+    assert list(closed.reason) == ["target"]
+
+
+def test_execute_partial_fill_records_filled_qty(provider, store, settings):
+    it = _save(store)
+    broker = _broker(provider, settings, fill_ratio=lambda i: 0.5)
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True)
+    assert _status(store, it.id) == "partial"
+    (pos,) = store.open_positions()
+    assert pos.qty == 2
+
+
+def test_execute_partial_sell_reduces_position(provider, store, settings):
+    pid = store.open_position(_position("T", date(2025, 8, 15), 125.0, qty=4))
+    sell = _save(store, ticker="T", side="sell", kind="exit", qty=4, position_id=pid,
+                 contract=OptionContract("T", date(2025, 8, 15), 125.0), reason="target")
+    broker = _broker(provider, settings, fill_ratio=lambda i: 0.5)
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True)
+    assert _status(store, sell.id) == "partial"
+    (pos,) = store.open_positions()
+    assert pos.id == pid and pos.qty == 2
+    assert store.closed_trades().empty
+
+
+def test_execute_roll_in_carries_first_entry_date(provider, store, settings):
+    first = date(2024, 9, 3)
+    pid = store.open_position(_position("CHEAP", MARCH_EXPIRY, 90.0, first_entry=first,
+                                        rolls=0))
+    out = _save(store, side="sell", kind="roll_out", qty=3, position_id=pid,
+                contract=OptionContract("CHEAP", MARCH_EXPIRY, 90.0), reason="roll")
+    new_c = OptionContract("CHEAP", date(2026, 1, 16), 90.0)
+    rin = _save(store, side="buy", kind="roll_in", qty=2, position_id=pid, contract=new_c,
+                reason="roll")
+    broker = _broker(provider, settings)
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True)
+    assert broker.submitted == [out.id, rin.id]
+    (pos,) = store.open_positions()
+    assert pos.contract == new_c and pos.qty == 2
+    assert pos.first_entry_date == first and pos.entry_date == AS_OF and pos.rolls == 1
+    assert pos.sector == "Industrials"
+    assert store.get_position(pid).id == pid  # closed position still retrievable
