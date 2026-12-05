@@ -120,8 +120,12 @@ class AlpacaBroker:
         orders = self.client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN,
                                                          limit=ORDERS_PAGE_LIMIT))
         for o in orders:
-            if intent_id_from(o.client_order_id) is not None:
+            if intent_id_from(o.client_order_id) is None:
+                continue
+            try:
                 self.client.cancel_order_by_id(o.id)
+            except Exception as exc:  # e.g. filled meanwhile; keep cancelling the rest
+                log.warning("cancel of order %s (%s) failed: %s", o.id, o.client_order_id, exc)
 
     def account(self) -> Account:
         a = self.client.get_account()

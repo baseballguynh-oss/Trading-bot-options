@@ -1,8 +1,10 @@
 from datetime import date
 
 from valbot.config import load_settings
+from valbot.options import chain as chain_mod
 from valbot.options.chain import (
     OptionContract,
+    expiry_horizon_days,
     build_synthetic_chain,
     strike_step,
     synthetic_expiries,
@@ -61,3 +63,13 @@ def test_synthetic_quote_none_at_or_after_expiry():
     bt = load_settings(env={}).backtest
     c = OptionContract("AAPL", date(2026, 12, 4), 100.0)
     assert synthetic_quote(c, date(2026, 12, 4), 100.0, 0.2, 0.05, bt) is None
+
+
+def test_expiry_horizon_shared_with_config():
+    """One definition of the expiry horizon: the longest hold plus one LEAPS year."""
+    hold = load_settings(env={}).exits.max_hold_days
+    assert expiry_horizon_days(hold) == hold + 365 == 913
+    assert chain_mod._HORIZON_DAYS == expiry_horizon_days(hold)
+    as_of = date(2026, 12, 4)
+    short = synthetic_expiries(as_of, horizon_days=expiry_horizon_days(200))
+    assert max(short) <= date(2028, 6, 21) < max(synthetic_expiries(as_of))

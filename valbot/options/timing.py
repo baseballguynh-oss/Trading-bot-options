@@ -5,10 +5,11 @@ import math
 from dataclasses import dataclass, field
 from datetime import date
 
+from valbot.options.chain import DEFAULT_MAX_HOLD_DAYS as _DEFAULT_MAX_DTE
+
 _BUCKET_LOW = 0.40
 _BUCKET_HIGH = 0.60
 _EARNINGS_PAD_DAYS = 7
-_DEFAULT_MAX_DTE = 548
 
 
 @dataclass(frozen=True)

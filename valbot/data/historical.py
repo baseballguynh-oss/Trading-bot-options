@@ -21,7 +21,7 @@ from valbot.data.rates import RateHistory, value_asof
 from valbot.data.sic_map import is_reit
 from valbot.data.snapshot_builder import SPLIT_BASIS_TODAY, FactTable, build_snapshot
 from valbot.options.chain import (OptionChain, OptionContract, OptionQuote, build_synthetic_chain,
-                                  synthetic_quote)
+                                  expiry_horizon_days, synthetic_quote)
 from valbot.valuation.inputs import CompanySnapshot
 from valbot.valuation.wacc import regress_beta
 
@@ -200,7 +200,8 @@ class HistoricalProvider:
         if spot is None or rv is None:
             return None
         return build_synthetic_chain(ticker, as_of, spot, rv * self.iv_multiplier,
-                                     self.risk_free(as_of), self.settings.backtest)
+                                     self.risk_free(as_of), self.settings.backtest,
+                                     expiry_horizon_days(self.settings.exits.max_hold_days))
 
     def quote(self, contract: OptionContract, as_of: date) -> OptionQuote | None:
         """Priced from the day's close, with rv30 and rates through that close."""

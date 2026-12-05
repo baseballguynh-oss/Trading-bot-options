@@ -240,6 +240,15 @@ def test_option_chain_iv_multiplier():
     assert p.option_chain("ACME", HOLIDAY) is None
 
 
+def test_option_chain_horizon_follows_max_hold_days():
+    p = make_provider()
+    full = max(p.option_chain("ACME", AS_OF).expiries())
+    assert (full - AS_OF).days <= 548 + 365
+    p.settings.exits.max_hold_days = 200
+    short = max(p.option_chain("ACME", AS_OF).expiries())
+    assert (short - AS_OF).days <= 200 + 365 < (full - AS_OF).days
+
+
 def test_option_chain_none_with_too_little_history():
     idx = _index(start="2021-08-20")
     spy, _ = market_pair(idx)

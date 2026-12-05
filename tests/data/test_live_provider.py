@@ -18,7 +18,7 @@ from valbot.config import load_settings
 from valbot.data import yfinance_live as live_mod
 from valbot.data.sic_map import industry_for_sic, sector_for_sic
 from valbot.data.yfinance_live import LiveProvider
-from valbot.options.chain import OptionContract
+from valbot.options.chain import OptionContract, expiry_horizon_days
 from valbot.store import Store
 
 TODAY = date(2026, 12, 4)
@@ -238,9 +238,11 @@ def test_chain_merge_open_interest(tmp_path):
     assert all(isinstance(r, GetOptionContractsRequest) for r in reqs)
     assert reqs[0].underlying_symbols == ["ACME"] and reqs[0].status == AssetStatus.ACTIVE
     assert reqs[1].page_token == "p2"
-    # Window: today .. the longest DTE the strategy may hold (exits.max_hold_days),
+    # Window: today .. the longest hold plus one LEAPS year (the synthetic chain horizon),
     # identical for the chain and the open-interest list; pages are large.
-    horizon = TODAY + timedelta(days=load_settings(env={}).exits.max_hold_days)
+    hold = load_settings(env={}).exits.max_hold_days
+    horizon = TODAY + timedelta(days=expiry_horizon_days(hold))
+    assert horizon == TODAY + timedelta(days=913)   # same horizon as the synthetic chain
     for r in reqs:
         assert r.expiration_date_gte == TODAY and r.expiration_date_lte == horizon
         assert r.limit == live_mod.OPTION_CONTRACTS_PAGE_LIMIT >= 1000
@@ -254,6 +256,15 @@ def test_chain_merge_open_interest(tmp_path):
     assert by[near_otm].open_interest is None and by[near_otm].volume is None
     assert by[far_atm].open_interest == 55 and by[far_atm].volume == 7
     assert store.iv_history("ACME", TODAY) == [0.31]   # ATM IV of the ~30-day expiry
+
+
+def test_january_leaps_beyond_max_hold_is_in_window():
+    """choose_expiry caps the target at max_hold_days and takes the first expiry on or
+    after it, often the next January LEAPS: that expiry must be quoted live too."""
+    leaps = date(2029, 1, 19)
+    assert (leaps - TODAY).days > load_settings(env={}).exits.max_hold_days
+    lo, hi = provider(FakeYF({}))._expiry_window(TODAY)
+    assert lo <= leaps <= hi
 
 
 def test_chain_none_without_spot_or_quotes():

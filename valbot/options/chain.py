@@ -9,7 +9,18 @@ import numpy as np
 
 from valbot.options.pricing import bs_call, bs_delta
 
-_HORIZON_DAYS = 913
+DEFAULT_MAX_HOLD_DAYS = 548   # config exits.max_hold_days (tests guard the match)
+LEAPS_EXTRA_DAYS = 365         # one more year of expiries: the next January LEAPS
+
+
+def expiry_horizon_days(max_hold_days: int) -> int:
+    """Longest DTE an offered expiry may have: choose_expiry caps its target at
+    max_hold_days and takes the first expiry on or after it (often the next January
+    LEAPS), so chains, synthetic and live alike, reach one LEAPS year further."""
+    return max_hold_days + LEAPS_EXTRA_DAYS
+
+
+_HORIZON_DAYS = expiry_horizon_days(DEFAULT_MAX_HOLD_DAYS)
 _MONTHLY_COUNT = 6
 _JANUARY_YEARS = 3
 _MIN_BID = 0.01
@@ -84,8 +95,8 @@ def _third_friday(year: int, month: int) -> date:
     return first_friday + timedelta(days=14)
 
 
-def synthetic_expiries(as_of: date) -> list[date]:
-    limit = as_of + timedelta(days=_HORIZON_DAYS)
+def synthetic_expiries(as_of: date, horizon_days: int = _HORIZON_DAYS) -> list[date]:
+    limit = as_of + timedelta(days=horizon_days)
     cands: list[date] = []
     y, m = as_of.year, as_of.month
     for _ in range(_MONTHLY_COUNT):
@@ -136,14 +147,15 @@ def synthetic_quote(
 
 
 def build_synthetic_chain(
-    underlying: str, as_of: date, spot: float, iv: float, r: float, cfg_backtest
+    underlying: str, as_of: date, spot: float, iv: float, r: float, cfg_backtest,
+    horizon_days: int = _HORIZON_DAYS,
 ) -> OptionChain:
     step = strike_step(spot)
     lo = math.ceil(0.5 * spot / step - 1e-9)
     hi = math.floor(1.5 * spot / step + 1e-9)
     strikes = np.arange(lo, hi + 1) * step
     quotes: list[OptionQuote] = []
-    for exp in synthetic_expiries(as_of):
+    for exp in synthetic_expiries(as_of, horizon_days):
         T = (exp - as_of).days / 365
         mids = np.asarray(bs_call(spot, strikes, T, r, iv))
         deltas = np.asarray(bs_delta(spot, strikes, T, r, iv))

@@ -200,6 +200,18 @@ def test_cancel_open_cancels_only_bot_orders(client_cls):
     client.cancel_orders.assert_not_called()
 
 
+def test_cancel_open_continues_after_a_failed_cancel(client_cls, caplog):
+    client = client_cls.return_value
+    client.get_orders.return_value = [
+        SimpleNamespace(id="o-1", client_order_id="valbot-20261204-7"),
+        SimpleNamespace(id="o-2", client_order_id="valbot-20261204-8")]
+    client.cancel_order_by_id.side_effect = [RuntimeError("already filled"), None]
+    b = AlpacaBroker(settings(), input_fn=never_prompted, recorded_qty=NONE_RECORDED)
+    b.cancel_open()
+    assert [c.args[0] for c in client.cancel_order_by_id.call_args_list] == ["o-1", "o-2"]
+    assert "o-1" in caplog.text
+
+
 def test_account(client_cls):
     client = client_cls.return_value
     client.get_account.return_value = SimpleNamespace(equity="101000.5", cash="90000",

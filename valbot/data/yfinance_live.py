@@ -34,7 +34,7 @@ from valbot.data.rates import PERCENT, TNX_SYMBOL, aaa_yield, value_asof
 from valbot.data.sic_map import is_reit
 from valbot.data.snapshot_builder import FactTable, build_snapshot
 from valbot.data.universe import current_sp500
-from valbot.options.chain import OptionChain, OptionContract, OptionQuote
+from valbot.options.chain import OptionChain, OptionContract, OptionQuote, expiry_horizon_days
 from valbot.store import Store
 from valbot.strategy_entries import ATM_IV_DTE
 from valbot.valuation.inputs import CompanySnapshot
@@ -193,9 +193,10 @@ class LiveProvider:
         return self.settings.valuation.aaa_fallback if v is None else v
 
     def _expiry_window(self, as_of: date) -> tuple[date, date]:
-        """Expiries the strategy can choose: today up to the longest DTE it may hold
-        (exits.max_hold_days, the max_dte the strategy passes to choose_expiry)."""
-        return as_of, as_of + timedelta(days=self.settings.exits.max_hold_days)
+        """Expiries the strategy can choose: today up to the shared chain horizon
+        (max_hold_days plus one LEAPS year, as for the synthetic backtest chain)."""
+        hold = self.settings.exits.max_hold_days
+        return as_of, as_of + timedelta(days=expiry_horizon_days(hold))
 
     def _open_interest(self, trading, ticker: str, as_of: date) -> dict[str, int | None]:
         """Open interest per OCC symbol over the expiry window, every page."""
