@@ -165,10 +165,20 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     return data or {}
 
 
-def _parse_bool(value: str | None, default: bool) -> bool:
+_TRUE_TOKENS = {"1", "true", "yes", "y", "on"}
+_FALSE_TOKENS = {"0", "false", "no", "n", "off"}
+
+
+def _parse_bool(value: str | None, default: bool, name: str = "value") -> bool:
+    """Fail closed: unrecognised values raise rather than silently meaning False (live)."""
     if value is None or value.strip() == "":
         return default
-    return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+    token = value.strip().lower()
+    if token in _TRUE_TOKENS:
+        return True
+    if token in _FALSE_TOKENS:
+        return False
+    raise ValueError(f"{name}={value!r} is not a recognised boolean (use true/false)")
 
 
 def _blank_to_none(value: str | None) -> str | None:
@@ -189,7 +199,7 @@ def load_settings(path: Path | None = None, env: Mapping[str, str] | None = None
     data["secrets"] = {
         "alpaca_key": _blank_to_none(env.get("ALPACA_API_KEY")),
         "alpaca_secret": _blank_to_none(env.get("ALPACA_SECRET_KEY")),
-        "alpaca_paper": _parse_bool(env.get("ALPACA_PAPER"), True),
+        "alpaca_paper": _parse_bool(env.get("ALPACA_PAPER"), True, "ALPACA_PAPER"),
         "sec_email": _blank_to_none(env.get("SEC_CONTACT_EMAIL")),
     }
     return Settings.model_validate(data)

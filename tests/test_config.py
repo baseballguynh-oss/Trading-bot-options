@@ -45,3 +45,17 @@ def test_yaml_deep_merged_over_defaults(tmp_path):
     s = load_settings(p, env={})
     assert s.risk.max_positions == 3
     assert s.risk.max_trade_pct == 0.02
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("true", True), ("1", True), ("YES", True), ("y", True), ("on", True),
+    ("false", False), ("0", False), ("No", False), ("n", False), ("OFF", False),
+])
+def test_alpaca_paper_recognised_tokens(raw, expected):
+    assert load_settings(env={"ALPACA_PAPER": raw}).secrets.alpaca_paper is expected
+
+
+@pytest.mark.parametrize("raw", ["ture", "flase", "2", "paper"])
+def test_alpaca_paper_typo_raises(raw):
+    with pytest.raises(ValueError, match="ALPACA_PAPER"):
+        load_settings(env={"ALPACA_PAPER": raw})
