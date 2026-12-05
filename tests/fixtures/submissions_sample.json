@@ -1,0 +1,28 @@
+{
+ "cik": "0000001234",
+ "name": "ACME CORP",
+ "sic": "3571",
+ "sicDescription": "Electronic Computers",
+ "tickers": [
+  "ACME"
+ ],
+ "filings": {
+  "recent": {
+   "accessionNumber": [
+    "0000001234-21-000020",
+    "0000001234-21-000010",
+    "0000001234-21-000002"
+   ],
+   "filingDate": [
+    "2021-08-05",
+    "2021-05-05",
+    "2021-02-20"
+   ],
+   "form": [
+    "10-Q",
+    "10-Q",
+    "10-K"
+   ]
+  }
+ }
+}
