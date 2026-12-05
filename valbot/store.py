@@ -153,6 +153,12 @@ class Store:
             (_iso(as_of),)).fetchall()
         return [self._intent(r) for r in rows]
 
+    def all_pending_intents(self) -> list[OrderIntent]:
+        """Pending intents of every day (the kill switch's flatten supersedes them)."""
+        rows = self.conn.execute(
+            "SELECT * FROM intents WHERE status='pending' ORDER BY as_of, id").fetchall()
+        return [self._intent(r) for r in rows]
+
     def get_intent(self, intent_id: int) -> OrderIntent | None:
         """The intent with this id, whatever its status."""
         row = self.conn.execute("SELECT * FROM intents WHERE id=?", (intent_id,)).fetchone()
