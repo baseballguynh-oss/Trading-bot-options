@@ -120,6 +120,7 @@ class TradingConfig(_Section):
     refresh_time: str
     execute_time: str
     scan_time: str
+    max_spot_age_days: int
 
 
 class PathsConfig(_Section):

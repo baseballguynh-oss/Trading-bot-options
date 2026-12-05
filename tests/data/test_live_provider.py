@@ -1,6 +1,6 @@
 """LiveProvider with a fake yfinance module and mocked Alpaca clients (no network)."""
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest import mock
 
@@ -161,6 +161,19 @@ def test_next_earnings_from_calendar():
     assert p.next_earnings("NONE", TODAY) is None
 
 
+def test_spot_none_when_last_bar_is_stale():
+    s = load_settings(env={})
+    assert s.trading.max_spot_age_days == 5
+    idx = pd.bdate_range("2026-01-02", "2026-11-27")   # last bar Fri 2026-11-27
+    frame = pd.DataFrame({"open": 1.0, "close": 2.0}, index=idx)
+    p = provider(FakeYF({"ACME": FakeTicker(frame)}), settings=s)
+    assert p.spot("ACME", date(2026, 12, 2)) == 2.0     # 5 calendar days old: ok
+    assert p.spot("ACME", date(2026, 12, 3)) is None    # 6 days old: stale
+    s.trading.max_spot_age_days = 10
+    p = provider(FakeYF({"ACME": FakeTicker(frame)}), settings=s)
+    assert p.spot("ACME", date(2026, 12, 3)) == 2.0
+
+
 def test_closes_and_spot():
     idx = pd.bdate_range("2026-01-02", "2026-12-04")
     frame = pd.DataFrame({"open": range(len(idx)), "close": [float(i) for i in range(len(idx))]},
@@ -225,6 +238,13 @@ def test_chain_merge_open_interest(tmp_path):
     assert all(isinstance(r, GetOptionContractsRequest) for r in reqs)
     assert reqs[0].underlying_symbols == ["ACME"] and reqs[0].status == AssetStatus.ACTIVE
     assert reqs[1].page_token == "p2"
+    # Window: today .. the longest DTE the strategy may hold (exits.max_hold_days),
+    # identical for the chain and the open-interest list; pages are large.
+    horizon = TODAY + timedelta(days=load_settings(env={}).exits.max_hold_days)
+    for r in reqs:
+        assert r.expiration_date_gte == TODAY and r.expiration_date_lte == horizon
+        assert r.limit == live_mod.OPTION_CONTRACTS_PAGE_LIMIT >= 1000
+    assert (req.expiration_date_gte, req.expiration_date_lte) == (TODAY, horizon)
 
     assert chain.underlying == "ACME" and chain.as_of == TODAY and chain.spot == 100.0
     by = {q.contract: q for q in chain.quotes}

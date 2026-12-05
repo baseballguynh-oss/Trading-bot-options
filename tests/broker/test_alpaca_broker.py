@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
-from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import LimitOrderRequest
 
 from valbot.broker import alpaca_broker as ab
@@ -15,6 +15,7 @@ from valbot.config import load_settings
 from valbot.options.chain import OptionContract
 from valbot.orders import OrderIntent
 from valbot.risk import LIVE_PHRASE, LiveTradingRefused
+from valbot.store import Store
 
 KEYS = {"ALPACA_API_KEY": "k-test", "ALPACA_SECRET_KEY": "s-test"}
 C = OptionContract("ACME", date(2027, 1, 15), 100.0)
@@ -26,6 +27,10 @@ def settings(mode="paper", paper="true", keys=True):
     s = load_settings(env=env)
     s.trading.mode = mode
     return s
+
+
+def NONE_RECORDED(_intent_id):  # noqa: N802
+    return 0
 
 
 def never_prompted(_prompt):
@@ -51,13 +56,14 @@ def order(client_order_id, filled_qty, avg, symbol=None):
 # ---- paper/live gate ----------------------------------------------------------
 
 def test_alpaca_paper_flag(client_cls):
-    AlpacaBroker(settings(), input_fn=never_prompted)
+    AlpacaBroker(settings(), input_fn=never_prompted, recorded_qty=NONE_RECORDED)
     client_cls.assert_called_once_with("k-test", "s-test", paper=True)
 
 
 def test_paper_mode_with_alpaca_paper_false_stays_paper(client_cls):
     """mode paper + ALPACA_PAPER=false is a mismatch: fail closed to paper=True."""
-    AlpacaBroker(settings(mode="paper", paper="false"), input_fn=never_prompted)
+    AlpacaBroker(settings(mode="paper", paper="false"), input_fn=never_prompted,
+                 recorded_qty=NONE_RECORDED)
     client_cls.assert_called_once_with("k-test", "s-test", paper=True)
     for call in client_cls.call_args_list:
         assert call.kwargs.get("paper") is True
@@ -65,13 +71,15 @@ def test_paper_mode_with_alpaca_paper_false_stays_paper(client_cls):
 
 def test_alpaca_live_requires_confirmation(client_cls):
     with pytest.raises(LiveTradingRefused):
-        AlpacaBroker(settings(mode="live", paper="false"), input_fn=lambda _: "yes")
+        AlpacaBroker(settings(mode="live", paper="false"), input_fn=lambda _: "yes",
+                     recorded_qty=NONE_RECORDED)
     client_cls.assert_not_called()
 
 
 def test_live_mode_with_alpaca_paper_true_refused(client_cls):
     with pytest.raises(LiveTradingRefused):
-        AlpacaBroker(settings(mode="live", paper="true"), input_fn=never_prompted)
+        AlpacaBroker(settings(mode="live", paper="true"), input_fn=never_prompted,
+                     recorded_qty=NONE_RECORDED)
     client_cls.assert_not_called()
 
 
@@ -84,7 +92,7 @@ def test_live_client_built_only_after_confirmation(client_cls):
         return LIVE_PHRASE
 
     client_cls.side_effect = lambda *a, **k: order_of_events.append("client") or mock.Mock()
-    AlpacaBroker(settings(mode="live", paper="false"), input_fn=confirm)
+    AlpacaBroker(settings(mode="live", paper="false"), input_fn=confirm, recorded_qty=NONE_RECORDED)
     assert order_of_events == ["prompt", "client"]
     client_cls.assert_called_once_with("k-test", "s-test", paper=False)
 
@@ -92,14 +100,15 @@ def test_live_client_built_only_after_confirmation(client_cls):
 @pytest.mark.parametrize("mode,paper", [("paper", "true"), ("live", "false")])
 def test_missing_keys_raise_before_any_client(client_cls, mode, paper):
     with pytest.raises(MissingAlpacaKeys, match="ALPACA_API_KEY"):
-        AlpacaBroker(settings(mode=mode, paper=paper, keys=False), input_fn=never_prompted)
+        AlpacaBroker(settings(mode=mode, paper=paper, keys=False), input_fn=never_prompted,
+                     recorded_qty=NONE_RECORDED)
     client_cls.assert_not_called()
 
 
 def test_one_blank_key_is_missing(client_cls):
     s = load_settings(env={"ALPACA_API_KEY": "k-test", "ALPACA_SECRET_KEY": ""})
     with pytest.raises(MissingAlpacaKeys, match="ALPACA_SECRET_KEY"):
-        AlpacaBroker(s, input_fn=never_prompted)
+        AlpacaBroker(s, input_fn=never_prompted, recorded_qty=NONE_RECORDED)
     client_cls.assert_not_called()
 
 
@@ -108,7 +117,7 @@ def test_one_blank_key_is_missing(client_cls):
 def test_submit_builds_limit_day_order(client_cls):
     client = client_cls.return_value
     client.submit_order.return_value = SimpleNamespace(id="ord-1")
-    b = AlpacaBroker(settings(), input_fn=never_prompted)
+    b = AlpacaBroker(settings(), input_fn=never_prompted, recorded_qty=NONE_RECORDED)
     assert b.submit(intent()) == "ord-1"
     (req,), _ = client.submit_order.call_args
     assert isinstance(req, LimitOrderRequest)
@@ -123,7 +132,7 @@ def test_submit_builds_limit_day_order(client_cls):
 def test_submit_sell_side_and_requires_intent_id(client_cls):
     client = client_cls.return_value
     client.submit_order.return_value = SimpleNamespace(id="ord-2")
-    b = AlpacaBroker(settings(), input_fn=never_prompted)
+    b = AlpacaBroker(settings(), input_fn=never_prompted, recorded_qty=NONE_RECORDED)
     b.submit(intent(side="sell", limit=3.996))
     (req,), _ = client.submit_order.call_args
     assert req.side == OrderSide.SELL
@@ -134,7 +143,7 @@ def test_submit_sell_side_and_requires_intent_id(client_cls):
 
 def test_poll_fills_maps_intents_and_never_double_reports(client_cls):
     client = client_cls.return_value
-    b = AlpacaBroker(settings(), input_fn=never_prompted)
+    b = AlpacaBroker(settings(), input_fn=never_prompted, recorded_qty=NONE_RECORDED)
     client.get_orders.return_value = [order("valbot-20261204-7", 1, 4.0),
                                       order("someone-else", 5, 1.0),
                                       order("valbot-20261204-8", 0, None)]
@@ -149,6 +158,22 @@ def test_poll_fills_maps_intents_and_never_double_reports(client_cls):
     assert b.poll_fills() == []
 
 
+def test_recorded_qty_is_required(client_cls):
+    with pytest.raises(TypeError):
+        AlpacaBroker(settings(), input_fn=never_prompted)
+
+
+def test_fresh_broker_reports_only_increment_over_store(client_cls, tmp_path):
+    """A restarted process with the real store: 2 of 3 already recorded -> reports 1."""
+    store = Store(tmp_path / "db.sqlite")
+    iid = store.save_intent(date(2026, 12, 4), intent(id=None))
+    store.record_fill(iid, 2, 4.10, date(2026, 12, 4))
+    client = client_cls.return_value
+    client.get_orders.return_value = [order(f"valbot-20261204-{iid}", 3, 4.10)]
+    b = AlpacaBroker(settings(), input_fn=never_prompted, recorded_qty=store.filled_qty)
+    assert [(f.intent_id, f.filled_qty) for f in b.poll_fills()] == [(iid, 1)]
+
+
 def test_poll_fills_skips_qty_already_recorded(client_cls):
     """After a restart, fills the store already holds are not reported again."""
     client = client_cls.return_value
@@ -161,13 +186,25 @@ def test_poll_fills_skips_qty_already_recorded(client_cls):
     assert b.poll_fills() == []
 
 
-def test_cancel_open_and_account(client_cls):
+def test_cancel_open_cancels_only_bot_orders(client_cls):
+    client = client_cls.return_value
+    mine = SimpleNamespace(id="o-1", client_order_id="valbot-20261204-7")
+    theirs = SimpleNamespace(id="o-2", client_order_id="my-own-order")
+    blank = SimpleNamespace(id="o-3", client_order_id=None)
+    client.get_orders.return_value = [mine, theirs, blank]
+    b = AlpacaBroker(settings(), input_fn=never_prompted, recorded_qty=NONE_RECORDED)
+    b.cancel_open()
+    (req,), _ = client.get_orders.call_args
+    assert req.status == QueryOrderStatus.OPEN
+    client.cancel_order_by_id.assert_called_once_with("o-1")
+    client.cancel_orders.assert_not_called()
+
+
+def test_account(client_cls):
     client = client_cls.return_value
     client.get_account.return_value = SimpleNamespace(equity="101000.5", cash="90000",
                                                       last_equity="100000")
-    b = AlpacaBroker(settings(), input_fn=never_prompted)
-    b.cancel_open()
-    client.cancel_orders.assert_called_once_with()
+    b = AlpacaBroker(settings(), input_fn=never_prompted, recorded_qty=NONE_RECORDED)
     assert b.account() == Account(equity=101000.5, cash=90000.0, open_equity=100000.0)
 
 
@@ -177,5 +214,5 @@ def test_paper_account_reachable():
     if not (s.secrets.alpaca_key and s.secrets.alpaca_secret):
         pytest.skip("no Alpaca paper keys in the environment")
     s.trading.mode = "paper"
-    acct = AlpacaBroker(s, input_fn=never_prompted).account()
+    acct = AlpacaBroker(s, input_fn=never_prompted, recorded_qty=NONE_RECORDED).account()
     assert acct.equity > 0

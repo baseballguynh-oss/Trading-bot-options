@@ -18,5 +18,6 @@ backtest:  {start: "2010-01-01", train_end: "2018-12-31", iv_multiplier: 1.1, se
             horizon_days: 548, min_bucket_events: 30, min_model_signals: 50, mult_clamp: [0.5, 2.0],
             dte_multiplier_choices: [1.5, 1.75, 2.0], event_cooldown_days: 30, initial_equity: 100000}
 gate:      {min_trades: 30, min_avg_return: 0.0, max_drawdown: 0.35}
-trading:   {mode: paper, timezone: America/New_York, refresh_time: "07:00", execute_time: "09:45", scan_time: "16:30"}
+trading:   {mode: paper, timezone: America/New_York, refresh_time: "07:00", execute_time: "09:45",
+            scan_time: "16:30", max_spot_age_days: 5}
 paths:     {data_dir: data, db: data/valbot.sqlite, reports_dir: reports, calibration: calibration.json}

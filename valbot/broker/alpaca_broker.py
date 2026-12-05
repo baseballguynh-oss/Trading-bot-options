@@ -72,10 +72,10 @@ def _num(v) -> float:
 
 
 class AlpacaBroker:
-    def __init__(self, settings: Settings, input_fn: Callable[[str], str] = input,
-                 recorded_qty: Callable[[int], int] | None = None):
-        """`recorded_qty(intent_id)` returns the filled quantity already recorded (e.g.
-        Store.filled_qty), so a restarted process never reports the same fill twice."""
+    def __init__(self, settings: Settings, *, recorded_qty: Callable[[int], int],
+                 input_fn: Callable[[str], str] = input):
+        """`recorded_qty(intent_id)` (required; pass Store.filled_qty) returns the filled
+        quantity already recorded, so a restarted process never reports a fill twice."""
         self.settings = settings
         self.client = make_trading_client(settings, input_fn)
         self._recorded_qty = recorded_qty
@@ -104,10 +104,9 @@ class AlpacaBroker:
                 continue
             qty, avg = int(_num(o.filled_qty)), _num(o.filled_avg_price)
             prev_qty, prev_avg = self._reported.get(iid, (0, 0.0))
-            if self._recorded_qty is not None:
-                recorded = int(self._recorded_qty(iid))
-                if recorded > prev_qty:  # recorded by an earlier process: price unknown
-                    prev_qty, prev_avg = recorded, avg
+            recorded = int(self._recorded_qty(iid))
+            if recorded > prev_qty:  # recorded by an earlier process: price unknown
+                prev_qty, prev_avg = recorded, avg
             new = qty - prev_qty
             if new <= 0:
                 continue
@@ -117,8 +116,12 @@ class AlpacaBroker:
         return fills
 
     def cancel_open(self) -> None:
-        """Cancels every open order on the account (Alpaca's cancel-all)."""
-        self.client.cancel_orders()
+        """Cancels the bot's open orders only; other orders on the account are left alone."""
+        orders = self.client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN,
+                                                         limit=ORDERS_PAGE_LIMIT))
+        for o in orders:
+            if intent_id_from(o.client_order_id) is not None:
+                self.client.cancel_order_by_id(o.id)
 
     def account(self) -> Account:
         a = self.client.get_account()

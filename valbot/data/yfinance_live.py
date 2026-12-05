@@ -47,6 +47,7 @@ CACHE_SUBDIR = "cache"
 OCC_TAIL = 15                # yymmdd + C/P + strike*1000 (8 digits)
 STRIKE_SCALE = 1000
 EARNINGS_KEY = "Earnings Date"
+OPTION_CONTRACTS_PAGE_LIMIT = 10_000   # Alpaca's maximum page size
 
 
 def _finite(v: Any) -> float | None:
@@ -191,13 +192,21 @@ class LiveProvider:
         v = value_asof(self._aaa, as_of)
         return self.settings.valuation.aaa_fallback if v is None else v
 
-    def _open_interest(self, trading, ticker: str) -> dict[str, int | None]:
+    def _expiry_window(self, as_of: date) -> tuple[date, date]:
+        """Expiries the strategy can choose: today up to the longest DTE it may hold
+        (exits.max_hold_days, the max_dte the strategy passes to choose_expiry)."""
+        return as_of, as_of + timedelta(days=self.settings.exits.max_hold_days)
+
+    def _open_interest(self, trading, ticker: str, as_of: date) -> dict[str, int | None]:
+        """Open interest per OCC symbol over the expiry window, every page."""
+        lo, hi = self._expiry_window(as_of)
         out: dict[str, int | None] = {}
         token = None
         while True:
             resp = trading.get_option_contracts(GetOptionContractsRequest(
                 underlying_symbols=[ticker], status=AssetStatus.ACTIVE,
-                type=ContractType.CALL, page_token=token))
+                type=ContractType.CALL, expiration_date_gte=lo, expiration_date_lte=hi,
+                limit=OPTION_CONTRACTS_PAGE_LIMIT, page_token=token))
             for c in resp.option_contracts or []:
                 oi = _finite(c.open_interest)
                 out[c.symbol] = None if oi is None else int(oi)
@@ -231,9 +240,16 @@ class LiveProvider:
                               self._splits(ticker), extras=self._extras(ticker))
 
     def spot(self, ticker: str, as_of: date) -> float | None:
-        """Latest close on or before `as_of`."""
+        """Latest close on or before `as_of`; None when that bar is more than
+        trading.max_spot_age_days calendar days old (stale data never prices a trade)."""
         c = self._close_series(ticker, as_of)
-        return None if c.empty else float(c.iloc[-1])
+        if c.empty:
+            return None
+        age = (as_of - c.index[-1].date()).days
+        if age > self.settings.trading.max_spot_age_days:
+            log.warning("%s: last close is %d days old on %s; no spot", ticker, age, as_of)
+            return None
+        return float(c.iloc[-1])
 
     def closes(self, ticker: str, end: date, days: int) -> pd.Series:
         c = self._close_series(ticker, end).tail(days)
@@ -246,11 +262,14 @@ class LiveProvider:
         spot = self.spot(ticker, as_of)
         if spot is None:
             return None
-        snaps = data.get_option_chain(OptionChainRequest(underlying_symbol=ticker,
-                                                         type=ContractType.CALL)) or {}
+        lo, hi = self._expiry_window(as_of)
+        # Same window as the open-interest list, so every quote can carry its OI.
+        snaps = data.get_option_chain(OptionChainRequest(
+            underlying_symbol=ticker, type=ContractType.CALL,
+            expiration_date_gte=lo, expiration_date_lte=hi)) or {}
         if not snaps:
             return None
-        oi = self._open_interest(trading, ticker)
+        oi = self._open_interest(trading, ticker, as_of)
         quotes = []
         for symbol, raw in snaps.items():
             contract = parse_occ(symbol)
