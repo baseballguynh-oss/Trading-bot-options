@@ -67,7 +67,7 @@ def candidate_strikes(
 def _skipped(label: str, quote: OptionQuote, why: str) -> StrikeEval:
     return StrikeEval(
         label, quote.contract.strike, None, None, float(quote.ask), None,
-        f"skipped: {why}",
+        f"{label} K={quote.contract.strike:g} skipped: {why}",
     )
 
 

@@ -74,3 +74,11 @@ def test_bad_iv_candidate_skipped():
     bad = replace(q, iv=float("nan"))
     r = simulate_ev(bad, SPOT, 140.0, 0.02, 1.0, R, AS_OF, opts, ex, _rng())
     assert r.ev is None and "skipped" in r.reason
+
+
+def test_skipped_candidate_label_and_strike_in_choice_reason():
+    chain, expiry, opts, ex = _setup()
+    atm = chain.nearest_strike(expiry, 100.0)
+    chain.quotes[chain.quotes.index(atm)] = replace(atm, iv=float("nan"))
+    ch = choose_strike(chain, expiry, SPOT, 140.0, 0.02, 1.0, R, AS_OF, opts, ex, _rng())
+    assert "atm K=100 skipped" in ch.reason
