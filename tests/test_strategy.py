@@ -386,7 +386,7 @@ def test_manage_holds_when_valuation_raised(settings, store):
     dec = _decisions(store)
     t = dec[dec.ticker == "T"]
     assert list(t.action) == ["error", "hold"]
-    assert t.reason.iloc[1] == "no valuation today"
+    assert t.reason.iloc[1].startswith("no valuation today")
 
 
 def test_manage_holds_when_snapshot_missing(provider, store, settings):
@@ -399,7 +399,7 @@ def test_manage_holds_when_snapshot_missing(provider, store, settings):
     assert intents == []
     dec = _decisions(store)
     t = dec[(dec.ticker == "T") & (dec.action == "hold")]
-    assert list(t.reason) == ["no valuation today"]
+    assert len(t) == 1 and t.reason.iloc[0].startswith("no valuation today")
 
 
 def test_kill_blocks_roll(provider, store, settings):
@@ -478,3 +478,45 @@ def test_submit_exception_does_not_stop_others(provider, store, settings):
     assert "broker rejected request" in err.reason.iloc[0]
     tickers = sorted(p.ticker for p in store.open_positions())
     assert tickers == ["CHEAP", "T"]
+
+
+# ---- fix round 2: checks that need no valuation still run ----------------
+
+def _no_valuation_provider(provider, ticker="T"):
+    real = provider.snapshot
+    provider.snapshot = lambda t, d: None if t == ticker else real(t, d)
+    return provider
+
+
+def test_no_valuation_premium_stop_sells(provider, store, settings):
+    _no_valuation_provider(provider)
+    # mid of the 125 Aug call is ~15; entry 40 puts it below the 50% stop
+    pid = store.open_position(_position("T", date(2025, 8, 15), 125.0, entry_premium=40.0,
+                                        entry_spot=110.0))
+    intents = manage_positions(AS_OF, provider, store, settings, Calibration.default(), rng(),
+                               account())
+    assert [(i.ticker, i.side, i.kind, i.position_id) for i in intents] == [
+        ("T", "sell", "exit", pid)]
+    assert intents[0].reason.startswith("premium stop")
+
+
+def test_no_valuation_near_expiry_sells(provider, store, settings):
+    _no_valuation_provider(provider)
+    pid = store.open_position(_position("T", MARCH_EXPIRY, 125.0, entry_premium=1.0,
+                                        entry_spot=110.0))
+    intents = manage_positions(AS_OF, provider, store, settings, Calibration.default(), rng(),
+                               account())
+    assert [(i.side, i.kind, i.position_id) for i in intents] == [("sell", "exit", pid)]
+    assert intents[0].reason == "DTE 18 <= 21 and no valuation today; cannot roll"
+
+
+def test_no_valuation_otherwise_holds(provider, store, settings):
+    _no_valuation_provider(provider)
+    store.open_position(_position("T", date(2025, 8, 15), 125.0, entry_premium=1.0,
+                                  entry_spot=110.0))
+    intents = manage_positions(AS_OF, provider, store, settings, Calibration.default(), rng(),
+                               account())
+    assert intents == []
+    dec = _decisions(store)
+    t = dec[(dec.ticker == "T") & (dec.action == "hold")]
+    assert t.reason.iloc[0].startswith("no valuation today")

@@ -39,7 +39,6 @@ from valbot.valuation.wacc import Rates, compute_rates
 DEFAULT_DTE_MULTIPLIER = 1.75
 GATE_BLOCK_REASON = "backtest gate not passed"
 KILL_REASON = "kill switch active"
-NO_VALUATION_REASON = "no valuation today"
 CONTRACT_MULTIPLIER = 100
 
 
@@ -246,16 +245,13 @@ def _manage_one(pos, as_of, provider, store, settings, calib, rng, account, valu
     quote = provider.quote(pos.contract, as_of)
     mid = quote.mid if quote is not None else None
     tv = valuations.get(t)
-    if tv is None and not flatten:
-        # Snapshot missing or valuation raised: a data gap, not a broken thesis (R10).
-        store.save_decision(run_id, as_of, t, "hold", NO_VALUATION_REASON,
-                            {"position_id": pos.id, "symbol": pos.contract.symbol,
-                             "spot": spot, "mid": mid})
-        return []
     c = tv.consensus if tv is not None and isinstance(tv.consensus, Consensus) else None
     gate_ok = bool(tv is not None and tv.gate is not None and tv.gate.passed)
+    # No valuation today (snapshot missing or valuation raised) is a data gap, not a
+    # broken thesis: decide_exit skips target/thesis but keeps the stop and DTE checks.
     dec = decide_exit(pos, as_of, spot, mid, c.consensus if c else None, gate_ok, flatten,
-                      settings.exits, min_new_dte=settings.options.min_dte)
+                      settings.exits, min_new_dte=settings.options.min_dte,
+                      consensus_known=tv is not None)
     details = {"position_id": pos.id, "symbol": pos.contract.symbol, "spot": spot, "mid": mid,
                "consensus": c.consensus if c else None, "sector": pos.sector,
                "dte": (pos.contract.expiry - as_of).days, "rolls": pos.rolls}

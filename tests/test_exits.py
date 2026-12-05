@@ -118,3 +118,34 @@ def test_min_new_dte_keyword(xcfg):
     pos = near(first_entry_date=AS_OF - timedelta(days=500))
     assert call(pos, cfg=xcfg, min_new_dte=30).action == "roll"
     assert replace(pos, rolls=0).rolls == 0
+
+
+# ---- consensus unknown (no valuation today) ------------------------------
+
+def test_unknown_consensus_skips_target_and_thesis(xcfg):
+    # spot above consensus and consensus below entry spot would both sell if known
+    d = call(spot=200.0, mid=9.0, consensus=None, gate=False, cfg=xcfg,
+             consensus_known=False)
+    assert d.action == "hold" and d.reason.startswith("no valuation today")
+
+
+def test_unknown_consensus_still_applies_premium_stop(xcfg):
+    d = call(mid=4.0, consensus=None, cfg=xcfg, consensus_known=False)
+    assert d.action == "sell" and d.reason.startswith("premium stop")
+
+
+def test_unknown_consensus_never_rolls(xcfg):
+    pos = make_pos(contract=OptionContract("ACME", AS_OF + timedelta(days=20), 100.0))
+    d = call(pos, consensus=None, gate=True, cfg=xcfg, consensus_known=False)
+    assert d.action == "sell"
+    assert d.reason == "DTE 20 <= 21 and no valuation today; cannot roll"
+
+
+def test_unknown_consensus_no_quote_holds(xcfg):
+    d = call(mid=None, consensus=None, cfg=xcfg, consensus_known=False)
+    assert d.action == "hold" and d.reason.startswith("no quote")
+
+
+def test_unknown_consensus_kill_still_sells(xcfg):
+    d = call(consensus=None, kill=True, cfg=xcfg, consensus_known=False)
+    assert d.action == "sell" and d.reason == "kill switch active"
