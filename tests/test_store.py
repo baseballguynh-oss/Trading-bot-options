@@ -148,3 +148,28 @@ def test_reduce_position_qty(store):
     store.close_position(pid, date(2026, 12, 20), 7.5, "target")
     with pytest.raises(KeyError):
         store.reduce_position_qty(pid, 1)
+
+
+def test_get_intent_any_status(store):
+    iid = store.save_intent(D, _intent())
+    store.mark_intent(iid, "submitted", "o-1")
+    it = store.get_intent(iid)
+    assert it.id == iid and it.contract == C and it.qty == 2 and it.kind == "entry"
+    assert store.get_intent(999) is None
+
+
+def test_filled_qty_sums_fills(store):
+    iid = store.save_intent(D, _intent(qty=5))
+    assert store.filled_qty(iid) == 0
+    store.record_fill(iid, 2, 5.0, D)
+    store.record_fill(iid, 1, 5.1, date(2026, 12, 5))
+    assert store.filled_qty(iid) == 3
+
+
+def test_add_to_position_averages_premium(store):
+    pid = store.open_position(_pos())  # 2 @ 5.0
+    assert store.add_to_position(pid, 2, 7.0) == 4
+    (p,) = store.open_positions()
+    assert p.qty == 4 and p.entry_premium == pytest.approx(6.0)
+    with pytest.raises(ValueError):
+        store.add_to_position(pid, 0, 7.0)

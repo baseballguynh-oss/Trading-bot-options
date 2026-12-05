@@ -39,6 +39,7 @@ from valbot.valuation.wacc import Rates, compute_rates
 DEFAULT_DTE_MULTIPLIER = 1.75
 GATE_BLOCK_REASON = "backtest gate not passed"
 KILL_REASON = "kill switch active"
+NO_VALUATION_REASON = "no valuation today"
 CONTRACT_MULTIPLIER = 100
 
 
@@ -216,8 +217,11 @@ def scan(as_of: date, provider: DataProvider, store: Store, settings: Settings,
 def manage_positions(as_of: date, provider: DataProvider, store: Store, settings: Settings,
                      calib: Calibration, rng: np.random.Generator, account: Account,
                      valuations: dict[str, TickerValuation] | None = None,
-                     flatten: bool = False, run_id: int | None = None) -> list[OrderIntent]:
-    """Apply decide_exit to each open position; a roll yields roll_out + roll_in."""
+                     flatten: bool = False, run_id: int | None = None,
+                     kill: bool = False) -> list[OrderIntent]:
+    """Apply decide_exit to each open position; a roll yields roll_out + roll_in.
+    A held ticker without today's valuation is carried ("no valuation today"); with the
+    kill switch on, a would-be roll is blocked (exits still run)."""
     positions = store.open_positions()
     if not positions:
         return []
@@ -229,19 +233,25 @@ def manage_positions(as_of: date, provider: DataProvider, store: Store, settings
     for pos in positions:
         try:
             intents += _manage_one(pos, as_of, provider, store, settings, calib, rng, account,
-                                   valuations, state, stats, flatten, run_id)
+                                   valuations, state, stats, flatten, run_id, kill)
         except Exception as exc:
             _error(store, run_id, as_of, pos.ticker, "position management", exc)
     return intents
 
 
 def _manage_one(pos, as_of, provider, store, settings, calib, rng, account, valuations,
-                state, stats, flatten, run_id) -> list[OrderIntent]:
+                state, stats, flatten, run_id, kill) -> list[OrderIntent]:
     t = pos.ticker
     spot = provider.spot(t, as_of)
     quote = provider.quote(pos.contract, as_of)
     mid = quote.mid if quote is not None else None
     tv = valuations.get(t)
+    if tv is None and not flatten:
+        # Snapshot missing or valuation raised: a data gap, not a broken thesis (R10).
+        store.save_decision(run_id, as_of, t, "hold", NO_VALUATION_REASON,
+                            {"position_id": pos.id, "symbol": pos.contract.symbol,
+                             "spot": spot, "mid": mid})
+        return []
     c = tv.consensus if tv is not None and isinstance(tv.consensus, Consensus) else None
     gate_ok = bool(tv is not None and tv.gate is not None and tv.gate.passed)
     dec = decide_exit(pos, as_of, spot, mid, c.consensus if c else None, gate_ok, flatten,
@@ -268,8 +278,11 @@ def _manage_one(pos, as_of, provider, store, settings, calib, rng, account, valu
     pick = select_contract(
         as_of, t, pos.sector, spot, c, tv.gate.margin_of_safety, provider, store, settings,
         calib, rng, account, state, stats,
-        max_dte=settings.exits.max_hold_days - held_days, is_roll=True)
+        max_dte=settings.exits.max_hold_days - held_days, is_roll=True, kill=kill)
     details["roll"] = pick.details
+    if pick.quote is None and pick.blocked and kill:
+        store.save_decision(run_id, as_of, t, "blocked", KILL_REASON, details)
+        return []
     if pick.quote is None:
         reason = f"roll not possible: {pick.reason}"
         store.save_decision(run_id, as_of, t, "sell", reason, details)
@@ -291,7 +304,7 @@ def run_decisions(as_of: date, provider: DataProvider, store: Store, settings: S
     """One valuation pass, then exits/rolls, then entries."""
     vals = value_universe(as_of, provider, store, settings, calib, run_id)
     out = manage_positions(as_of, provider, store, settings, calib, rng, account,
-                           valuations=vals, flatten=flatten, run_id=run_id)
+                           valuations=vals, flatten=flatten, run_id=run_id, kill=kill)
     return out + scan(as_of, provider, store, settings, calib, rng, account,
                       valuations=vals, kill=kill, run_id=run_id)
 
@@ -305,7 +318,8 @@ def execute(as_of: date, provider: DataProvider, broker: Broker, store: Store,
     """Submit the day's pending intents (sells first) and apply the resulting fills.
 
     Only intents still 'pending' are processed, so a rerun never resubmits. Unfilled
-    orders are left open; the caller cancels them at day end."""
+    orders are left open; the caller cancels them at day end. A submit that raises
+    cancels that intent (no retry, so no duplicate) and records an "error" decision."""
     quote_fn = quote_fn or provider.quote
     pending = sorted(store.pending_intents(as_of), key=lambda i: i.side != "sell")
     submitted: dict[int, OrderIntent] = {}
@@ -326,8 +340,17 @@ def execute(as_of: date, provider: DataProvider, broker: Broker, store: Store,
             refuse(it, "cancelled", "no quote at execution")
         else:
             it.limit_price = limit_price(q, it.side, settings.options)
-            store.mark_intent(it.id, "submitted", broker.submit(it))
+            try:
+                order_id = broker.submit(it)
+            except Exception as exc:  # one rejected order must not stop the others
+                store.mark_intent(it.id, "cancelled")
+                store.save_decision(None, as_of, it.ticker, "error",
+                                    f"submit failed: {type(exc).__name__}: {exc}",
+                                    {"intent_id": it.id, "kind": it.kind, "side": it.side})
+                continue
+            store.mark_intent(it.id, "submitted", order_id)
             submitted[it.id] = it
+    # Always poll: fills of orders submitted earlier (async brokers) arrive here too.
     fills = broker.poll_fills()
     apply_fills(fills, store, as_of, submitted, provider)
     return fills
@@ -347,23 +370,19 @@ def _entry_spot(provider: DataProvider, ticker: str, as_of: date) -> tuple[float
 
 def apply_fills(fills: list[Fill], store: Store, as_of: date,
                 intents_by_id: dict[int, OrderIntent], provider: DataProvider) -> None:
-    """Record fills and update positions with the filled quantity only."""
-    filled: dict[int, int] = {}
+    """Record fills and update positions with the filled quantity only.
+
+    Intents not in `intents_by_id` (submitted on an earlier call) are read from the
+    store. Status is filled/partial on the cumulative filled quantity across fills."""
     for f in fills:
         store.record_fill(f.intent_id, f.filled_qty, f.price, as_of)
-        it = intents_by_id.get(f.intent_id)
+        it = intents_by_id.get(f.intent_id) or store.get_intent(f.intent_id)
         if it is None or f.filled_qty <= 0:
             continue
-        filled[it.id] = filled.get(it.id, 0) + f.filled_qty
-        store.mark_intent(it.id, "filled" if filled[it.id] >= it.qty else "partial")
+        total = store.filled_qty(it.id)
+        store.mark_intent(it.id, "filled" if total >= it.qty else "partial")
         if it.side == "buy":
-            old = store.get_position(it.position_id) if it.kind == "roll_in" \
-                and it.position_id is not None else None
-            spot, sector = _entry_spot(provider, it.ticker, as_of)
-            store.open_position(OpenPosition(
-                None, it.ticker, old.sector if old else (sector or "Unknown"), it.contract,
-                f.filled_qty, f.price, spot, as_of,
-                old.first_entry_date if old else as_of, old.rolls + 1 if old else 0))
+            _apply_buy(it, f, total - f.filled_qty, store, as_of, provider)
             continue
         pos = next((p for p in store.open_positions() if p.id == it.position_id), None)
         if pos is None:
@@ -372,3 +391,20 @@ def apply_fills(fills: list[Fill], store: Store, as_of: date,
             store.reduce_position_qty(pos.id, f.filled_qty)
         else:
             store.close_position(pos.id, as_of, f.price, it.reason)
+
+
+def _apply_buy(it: OrderIntent, f: Fill, prior_qty: int, store: Store, as_of: date,
+               provider: DataProvider) -> None:
+    if prior_qty > 0:  # a later fill of the same order adds to the position it opened
+        same = next((p for p in store.open_positions()
+                     if p.ticker == it.ticker and p.contract == it.contract), None)
+        if same is not None:
+            store.add_to_position(same.id, f.filled_qty, f.price)
+            return
+    old = store.get_position(it.position_id) if it.kind == "roll_in" \
+        and it.position_id is not None else None
+    spot, sector = _entry_spot(provider, it.ticker, as_of)
+    store.open_position(OpenPosition(
+        None, it.ticker, old.sector if old else (sector or "Unknown"), it.contract,
+        f.filled_qty, f.price, spot, as_of,
+        old.first_entry_date if old else as_of, old.rolls + 1 if old else 0))

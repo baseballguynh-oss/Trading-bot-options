@@ -372,3 +372,109 @@ def test_execute_roll_in_carries_first_entry_date(provider, store, settings):
     assert pos.first_entry_date == first and pos.entry_date == AS_OF and pos.rolls == 1
     assert pos.sector == "Industrials"
     assert store.get_position(pid).id == pid  # closed position still retrievable
+
+
+# ---- fix round 1 --------------------------------------------------------
+
+def test_manage_holds_when_valuation_raised(settings, store):
+    p = FakeProvider(AS_OF, settings.backtest, raise_on={"snapshot": {"T"}})
+    store.open_position(_position("T", date(2025, 8, 15), 125.0, entry_premium=1.0,
+                                  entry_spot=110.0))
+    intents = run_decisions(AS_OF, p, store, settings, Calibration.default(), rng(),
+                            account(), kill=False)
+    assert all(i.ticker != "T" for i in intents)
+    dec = _decisions(store)
+    t = dec[dec.ticker == "T"]
+    assert list(t.action) == ["error", "hold"]
+    assert t.reason.iloc[1] == "no valuation today"
+
+
+def test_manage_holds_when_snapshot_missing(provider, store, settings):
+    real = provider.snapshot
+    provider.snapshot = lambda t, d: None if t == "T" else real(t, d)
+    store.open_position(_position("T", date(2025, 8, 15), 125.0, entry_premium=1.0,
+                                  entry_spot=110.0))
+    intents = manage_positions(AS_OF, provider, store, settings, Calibration.default(), rng(),
+                               account())
+    assert intents == []
+    dec = _decisions(store)
+    t = dec[(dec.ticker == "T") & (dec.action == "hold")]
+    assert list(t.reason) == ["no valuation today"]
+
+
+def test_kill_blocks_roll(provider, store, settings):
+    store.open_position(_position("CHEAP", MARCH_EXPIRY, 90.0))
+    intents = run_decisions(AS_OF, provider, store, settings, Calibration.default(), rng(),
+                            account(), kill=True)
+    assert intents == [] and store.pending_intents(AS_OF) == []
+    dec = _decisions(store)
+    cheap = dec[dec.ticker == "CHEAP"]
+    assert "blocked" in list(cheap.action)
+    assert cheap[cheap.action == "blocked"].reason.iloc[0] == "kill switch active"
+
+
+class ScriptedBroker:
+    """Fills nothing at submit; each poll releases the next scripted batch of fills."""
+
+    def __init__(self, batches, fail_ids=()):
+        self.batches = list(batches)
+        self.fail_ids = set(fail_ids)
+        self.submitted: list[int] = []
+
+    def account(self):
+        return account()
+
+    def submit(self, intent):
+        if intent.id in self.fail_ids:
+            raise RuntimeError("broker rejected request")
+        self.submitted.append(intent.id)
+        return f"o-{intent.id}"
+
+    def poll_fills(self):
+        return self.batches.pop(0) if self.batches else []
+
+    def cancel_open(self):
+        pass
+
+
+def test_fill_arriving_on_later_execute_opens_position(provider, store, settings):
+    from valbot.orders import Fill
+    it = _save(store)
+    broker = ScriptedBroker([[], [Fill(it.id, 4, 2.5)]])
+    assert execute(AS_OF, provider, broker, store, settings, allow_orders=True) == []
+    assert _status(store, it.id) == "submitted" and store.open_positions() == []
+    fills = execute(AS_OF, provider, broker, store, settings, allow_orders=True)
+    assert [(f.intent_id, f.filled_qty) for f in fills] == [(it.id, 4)]
+    assert broker.submitted == [it.id]
+    assert _status(store, it.id) == "filled"
+    (pos,) = store.open_positions()
+    assert pos.qty == 4 and pos.entry_premium == 2.5
+
+
+def test_partial_fills_across_calls_accumulate(provider, store, settings):
+    from valbot.orders import Fill
+    it = _save(store)
+    broker = ScriptedBroker([[Fill(it.id, 1, 2.0)], [Fill(it.id, 3, 3.0)]])
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True)
+    assert _status(store, it.id) == "partial"
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True)
+    assert _status(store, it.id) == "filled"
+    (pos,) = store.open_positions()
+    assert pos.qty == 4 and pos.entry_premium == pytest.approx(2.75)
+
+
+def test_submit_exception_does_not_stop_others(provider, store, settings):
+    from valbot.orders import Fill
+    pid = store.open_position(_position("T", date(2025, 8, 15), 125.0))
+    sell = _save(store, ticker="T", side="sell", kind="exit", qty=3, position_id=pid,
+                 contract=OptionContract("T", date(2025, 8, 15), 125.0), reason="target")
+    buy = _save(store)
+    broker = ScriptedBroker([[Fill(buy.id, 4, 2.5)]], fail_ids={sell.id})
+    fills = execute(AS_OF, provider, broker, store, settings, allow_orders=True)
+    assert broker.submitted == [buy.id] and len(fills) == 1
+    assert _status(store, sell.id) == "cancelled" and _status(store, buy.id) == "filled"
+    dec = _decisions(store)
+    err = dec[(dec.ticker == "T") & (dec.action == "error")]
+    assert "broker rejected request" in err.reason.iloc[0]
+    tickers = sorted(p.ticker for p in store.open_positions())
+    assert tickers == ["CHEAP", "T"]

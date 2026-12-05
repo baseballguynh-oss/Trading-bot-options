@@ -128,16 +128,25 @@ class Store:
         self.conn.commit()
         return int(cur.lastrowid)
 
-    def pending_intents(self, as_of: date) -> list[OrderIntent]:
-        rows = self.conn.execute(
-            "SELECT * FROM intents WHERE as_of=? AND status='pending' ORDER BY id",
-            (_iso(as_of),)).fetchall()
-        return [OrderIntent(
+    @staticmethod
+    def _intent(r: sqlite3.Row) -> OrderIntent:
+        return OrderIntent(
             as_of=date.fromisoformat(r["as_of"]), ticker=r["ticker"], side=r["side"],
             contract=OptionContract(r["underlying"], date.fromisoformat(r["expiry"]),
                                     r["strike"], r["right"]),
             qty=r["qty"], limit_price=r["limit_price"], reason=r["reason"], kind=r["kind"],
-            position_id=r["position_id"], id=r["id"]) for r in rows]
+            position_id=r["position_id"], id=r["id"])
+
+    def pending_intents(self, as_of: date) -> list[OrderIntent]:
+        rows = self.conn.execute(
+            "SELECT * FROM intents WHERE as_of=? AND status='pending' ORDER BY id",
+            (_iso(as_of),)).fetchall()
+        return [self._intent(r) for r in rows]
+
+    def get_intent(self, intent_id: int) -> OrderIntent | None:
+        """The intent with this id, whatever its status."""
+        row = self.conn.execute("SELECT * FROM intents WHERE id=?", (intent_id,)).fetchone()
+        return None if row is None else self._intent(row)
 
     def mark_intent(self, intent_id: int, status: str, order_id: str | None = None) -> None:
         if status not in _STATUSES:
@@ -152,6 +161,13 @@ class Store:
             "INSERT INTO fills(intent_id, as_of, filled_qty, price) VALUES (?,?,?,?)",
             (intent_id, _iso(as_of), filled_qty, price))
         self.conn.commit()
+
+    def filled_qty(self, intent_id: int) -> int:
+        """Total quantity recorded in fills for this intent, across all days."""
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(filled_qty), 0) AS q FROM fills WHERE intent_id=?",
+            (intent_id,)).fetchone()
+        return int(row["q"])
 
     # positions --------------------------------------------------------
     def open_position(self, pos: OpenPosition) -> int:
@@ -194,6 +210,23 @@ class Store:
         self.conn.execute("UPDATE positions SET qty=? WHERE id=?", (remaining, position_id))
         self.conn.commit()
         return remaining
+
+    def add_to_position(self, position_id: int, qty: int, price: float) -> int:
+        """A later fill of the same buy: add `qty` at `price`, averaging the entry premium.
+        Returns the new quantity."""
+        row = self.conn.execute(
+            "SELECT qty, entry_premium FROM positions WHERE id=? AND status='open'",
+            (position_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"no open position {position_id}")
+        if qty <= 0:
+            raise ValueError(f"add qty must be positive, got {qty}")
+        total = row["qty"] + qty
+        prem = (row["entry_premium"] * row["qty"] + price * qty) / total
+        self.conn.execute("UPDATE positions SET qty=?, entry_premium=? WHERE id=?",
+                          (total, prem, position_id))
+        self.conn.commit()
+        return total
 
     @staticmethod
     def _position(r: sqlite3.Row) -> OpenPosition:
