@@ -48,7 +48,9 @@ def model_signals(valuations: pd.DataFrame, closes: dict[str, pd.Series], mos: f
     `valuations` has columns as_of, ticker, model, value, price. Rows with no value,
     a value <= 0, or a ticker without closes are ignored. The forward window of a
     signal on day D is the closes on (D, D + horizon_days]; days_to_hit is the calendar
-    days to the first close >= value (NaN when not hit)."""
+    days to the first close >= value (NaN when not hit). A signal whose window runs
+    past the ticker's last close (D + horizon_days > last close date) is dropped: its
+    outcome is not known yet, and scoring it as a miss would bias the hit rate."""
     out = []
     v = valuations.dropna(subset=["value", "price"])
     v = v[(v["value"] > 0)]
@@ -63,6 +65,10 @@ def model_signals(valuations: pd.DataFrame, closes: dict[str, pd.Series], mos: f
         px = s.to_numpy(dtype=float)
         table = _sparse_max(px)
         sig_t = np.array([d.toordinal() for d in _as_dates(g["as_of"])], dtype=np.int64)
+        complete = sig_t + horizon_days <= t[-1]
+        g, sig_t = g[complete], sig_t[complete]
+        if g.empty:
+            continue
         value = g["value"].to_numpy(dtype=float)
         lo = np.searchsorted(t, sig_t, side="right")
         hi = np.searchsorted(t, sig_t + horizon_days, side="right")

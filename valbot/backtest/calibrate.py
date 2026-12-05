@@ -8,6 +8,7 @@ pass-1 fit, every DTE multiplier choice) -> out-of-sample metrics and the gate; 
 final fit over both passes is what live trading uses."""
 from __future__ import annotations
 
+import logging
 import math
 import subprocess
 from collections.abc import Callable
@@ -29,6 +30,8 @@ EVENT_COLUMNS = ["ticker", "sector", "as_of", "mos", "gap0", "duration", "observ
 ALL = "*"
 UNKNOWN_SECTOR = "Unknown"
 _REPO = Path(__file__).resolve().parents[2]
+
+log = logging.getLogger(__name__)
 
 
 def _as_date(d) -> date:
@@ -186,11 +189,16 @@ def git_commit() -> str:
 
 @dataclass
 class PassData:
-    """What one backtest pass produced, for fitting and reporting."""
+    """What one backtest pass produced, for fitting and reporting. `consensus` and
+    `valuations` are the pass's stored rows (kept after its store closes) so the
+    final fit can re-score them with closes through the end of the full period."""
     result: BacktestResult
+    consensus: pd.DataFrame   # as_of, ticker, sector, price, consensus, gate_passed, mos
+    valuations: pd.DataFrame  # as_of, ticker, model, value, price
     events: pd.DataFrame
     signals: pd.DataFrame
     consensus_signals: pd.DataFrame
+    skipped_tickers: list[str]
 
 
 @dataclass
@@ -198,8 +206,8 @@ class WalkForwardResult:
     calibration: Calibration
     in_sample: PassData
     out_of_sample: dict[float, PassData]  # dte multiplier -> pass-2 run
-    events: pd.DataFrame                  # both passes (final fit input)
-    scorecard: pd.DataFrame               # both passes (final fit input)
+    events: pd.DataFrame                  # both passes, scored through `end`
+    scorecard: pd.DataFrame               # both passes, scored through `end`
 
 
 def _sector(provider, ticker: str, as_of: date) -> str:
@@ -210,41 +218,56 @@ def _sector(provider, ticker: str, as_of: date) -> str:
     return getattr(snap, "sector", None) or UNKNOWN_SECTOR
 
 
-def _closes(provider, tickers, start: date, end: date) -> dict[str, pd.Series]:
-    """Closes from `start` through `end` (outcomes are not observed past `end`)."""
+def _closes(provider, tickers, start: date, end: date
+            ) -> tuple[dict[str, pd.Series], list[str]]:
+    """Closes from `start` through `end` (outcomes are not observed past `end`), and
+    the tickers whose closes could not be loaded (logged; they are left out)."""
     n = (end - start).days + 1
-    out = {}
+    out, skipped = {}, []
     for t in tickers:
         try:
             s = provider.closes(t, end, n)
-        except Exception:
+        except Exception as exc:
+            log.warning("calibration: no closes for %s (%s: %s); ticker skipped",
+                        t, type(exc).__name__, exc)
+            skipped.append(t)
             continue
-        if s is not None and not s.empty:
-            out[t] = s
-    return out
+        if s is None or s.empty:
+            log.warning("calibration: no closes for %s in %s..%s; ticker skipped",
+                        t, start, end)
+            skipped.append(t)
+            continue
+        out[t] = s
+    return out, skipped
 
 
-def _pass_data(result: BacktestResult, store: Store, provider, settings: Settings,
-               start: date, end: date) -> PassData:
-    bt, mos = settings.backtest, settings.consensus.min_margin_of_safety
+def _frames(store: Store, provider) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(consensus rows with sector, valuation rows with the day's price) of a pass."""
     cons = store.all_consensus()
-    vals = store.all_valuations()
-    tickers = sorted(set(cons["ticker"]) | set(vals["ticker"]))
-    closes = _closes(provider, tickers, start, end)
     last_seen = cons.groupby("ticker")["as_of"].max().to_dict() if len(cons) else {}
     sectors = {t: _sector(provider, t, _as_date(last_seen[t])) for t in last_seen}
     cons = cons.assign(sector=[sectors.get(t, UNKNOWN_SECTOR) for t in cons["ticker"]])
-    events = gate_events(cons, closes, bt.event_cooldown_days, bt.horizon_days)
     prices = cons[["as_of", "ticker", "price"]].drop_duplicates(["as_of", "ticker"],
                                                                 keep="last")
-    v = vals.drop_duplicates(["as_of", "ticker", "model"], keep="last")
-    v = v.merge(prices, on=["as_of", "ticker"], how="inner")
-    signals = model_signals(v, closes, mos, bt.horizon_days)
+    vals = store.all_valuations().drop_duplicates(["as_of", "ticker", "model"], keep="last")
+    return cons, vals.merge(prices, on=["as_of", "ticker"], how="inner")
+
+
+def _score(cons: pd.DataFrame, vals: pd.DataFrame, provider, settings: Settings,
+           start: date, end: date
+           ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, list[str]]:
+    """Gate events, model signals and consensus signals, with outcomes observed
+    through `end`; plus the tickers skipped for lack of closes."""
+    bt, mos = settings.backtest, settings.consensus.min_margin_of_safety
+    tickers = sorted(set(cons["ticker"]) | set(vals["ticker"]))
+    closes, skipped = _closes(provider, tickers, start, end)
+    events = gate_events(cons, closes, bt.event_cooldown_days, bt.horizon_days)
+    signals = model_signals(vals, closes, mos, bt.horizon_days)
     c = cons.drop_duplicates(["as_of", "ticker"], keep="last")
     c = c.assign(model=CONSENSUS_MODEL, value=c["consensus"])
     cons_sig = model_signals(c[["as_of", "ticker", "model", "value", "price"]], closes, mos,
                              bt.horizon_days)
-    return PassData(result, events, signals, cons_sig)
+    return events, signals, cons_sig, skipped
 
 
 def _fit(events: pd.DataFrame, signals: pd.DataFrame, cons_sig: pd.DataFrame,
@@ -256,14 +279,16 @@ def _fit(events: pd.DataFrame, signals: pd.DataFrame, cons_sig: pd.DataFrame,
     return kappa, mults, card
 
 
-def _run(provider_factory, settings, calib, start, end, store_factory, seed):
+def _run(provider_factory, settings, calib, start, end, store_factory, seed) -> PassData:
     provider = provider_factory()
     store = store_factory()  # run_backtest needs a fresh store for every pass
     try:
         result = run_backtest(provider, settings, calib, start, end, store, seed=seed)
-        return _pass_data(result, store, provider, settings, start, end)
+        cons, vals = _frames(store, provider)
     finally:
         store.close()
+    events, signals, cons_sig, skipped = _score(cons, vals, provider, settings, start, end)
+    return PassData(result, cons, vals, events, signals, cons_sig, skipped)
 
 
 def walk_forward_detail(provider_factory: Callable[[], object], settings: Settings,
@@ -301,12 +326,18 @@ def walk_forward_detail(provider_factory: Callable[[], object], settings: Settin
     oos = p2[best].result.metrics
     passed, reasons = gate_check(oos, settings.gate)
 
-    # final fit over both passes (pass 2 valuations do not depend on the DTE choice)
-    events = pd.concat([p1.events, p2[best].events], ignore_index=True)
-    signals = pd.concat([p1.signals, p2[best].signals], ignore_index=True)
-    cons_sig = pd.concat([p1.consensus_signals, p2[best].consensus_signals],
-                         ignore_index=True)
+    # final fit over the full period: both passes' rows re-scored with closes through
+    # `end`, so pass-1 outcomes after train_end count (pass 2 valuations do not depend
+    # on the DTE choice, so the best run's rows stand for all of them)
+    cons = pd.concat([p1.consensus, p2[best].consensus], ignore_index=True)
+    vals = pd.concat([p1.valuations, p2[best].valuations], ignore_index=True)
+    events, signals, cons_sig, skipped = _score(cons, vals, provider_factory(), settings,
+                                                start, end)
     kappa, mults, card = _fit(events, signals, cons_sig, settings)
+    skipped_all = sorted(set(skipped).union(p1.skipped_tickers,
+                                            *(p.skipped_tickers for p in p2.values())))
+    equity = p2[best].result.equity
+    last_data = max(_as_date(d) for d in equity.index).isoformat() if len(equity) else None
 
     meta = {
         "train": {"start": start.isoformat(), "end": train_end.isoformat()},
@@ -314,6 +345,9 @@ def walk_forward_detail(provider_factory: Callable[[], object], settings: Settin
         "oos_metrics": oos,
         "in_sample_metrics": p1.result.metrics,
         "dte_choice_avg_return": {str(m): p2[m].result.metrics.get("avg_return") for m in p2},
+        "dte_chosen_on": f"test window {test_start}..{end}",
+        "last_data_date": last_data,
+        "skipped_tickers": skipped_all,
         "gate_reasons": reasons,
         "pass1_kappa": kappa1,
         "pass1_multipliers": mults1,

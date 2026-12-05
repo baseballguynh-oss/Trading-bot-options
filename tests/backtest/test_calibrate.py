@@ -134,7 +134,7 @@ def test_model_signals_hit_and_days():
         "model": ["dcf", "graham", "pe"],
         "value": [100.0, 200.0, 80.0],   # pe: (80-70)/80 = 12.5% -> not a signal
         "price": [70.0, 70.0, 70.0]})
-    sig = model_signals(vals, closes, mos=0.25, horizon_days=548)
+    sig = model_signals(vals, closes, mos=0.25, horizon_days=60)  # data covers 69 days
     assert list(sig.columns) == ["model", "ticker", "as_of", "hit", "days_to_hit"]
     assert set(sig["model"]) == {"dcf", "graham"}
     dcf = sig[sig["model"] == "dcf"].iloc[0]
@@ -152,6 +152,20 @@ def test_model_signals_horizon_limit():
                          "value": [100.0], "price": [70.0]})
     sig = model_signals(vals, closes, mos=0.25, horizon_days=39)
     assert bool(sig.iloc[0]["hit"]) is False
+
+
+def test_model_signals_drops_incomplete_forward_window():
+    start = date(2020, 1, 1)
+    closes = {"X": _daily(start, [70.0] * 40 + [100.0] * 30)}  # last close: day 69
+    vals = pd.DataFrame({
+        "as_of": [start, start + timedelta(days=9), start + timedelta(days=10)],
+        "ticker": ["X", "X", "X"], "model": ["dcf", "dcf", "dcf"],
+        "value": [100.0, 100.0, 100.0], "price": [70.0, 70.0, 70.0]})
+    sig = model_signals(vals, closes, mos=0.25, horizon_days=60)
+    # day 10 + 60 = day 70 > last close: dropped even though it would hit on day 40;
+    # day 9 + 60 = day 69 is complete and kept
+    assert list(sig["as_of"]) == [start, start + timedelta(days=9)]
+    assert list(sig["days_to_hit"]) == [40.0, 31.0]
 
 
 def test_model_signals_ignores_missing_and_non_positive_values():
@@ -261,7 +275,8 @@ def test_git_commit_falls_back_to_unknown(monkeypatch):
 
 D = date.fromisoformat
 P1_START, TRAIN_END, END = D("2020-01-01"), D("2020-06-30"), D("2021-06-30")
-P1_DATES = [D("2020-01-02"), D("2020-02-03"), D("2020-03-05")]
+P1_DATES = [D("2020-01-02"), D("2020-02-01"), D("2020-03-02")]  # +120d <= train_end
+LATE_DATES = [D("2020-04-01"), D("2020-05-01")]  # CCC: closes 100 only on 2020-07-20
 P2_DATES = [D("2020-08-03"), D("2020-09-02")]
 
 
@@ -272,11 +287,15 @@ class StubProvider:
         days = pd.date_range(P1_START, END + timedelta(days=30))
         aaa = [70.0 if d.date() < D("2020-04-15") else 100.0 for d in days]
         bbb = [50.0 if d.date() < D("2020-10-01") else 100.0 for d in days]
+        ccc = [50.0 if d.date() < D("2020-07-20") else 100.0 for d in days]
         idx = [d.date() for d in days]
-        self._closes = {"AAA": pd.Series(aaa, index=idx), "BBB": pd.Series(bbb, index=idx)}
-        self.sectors = {"AAA": "Industrials", "BBB": "Energy"}
+        self._closes = {"AAA": pd.Series(aaa, index=idx), "BBB": pd.Series(bbb, index=idx),
+                        "CCC": pd.Series(ccc, index=idx)}
+        self.sectors = {"AAA": "Industrials", "BBB": "Energy", "CCC": "Tech"}
 
     def closes(self, ticker, end, days):
+        if ticker == "BROKEN":
+            raise RuntimeError("no prices")
         s = self._closes[ticker]
         return s[[d <= end for d in s.index]].tail(days)
 
@@ -312,6 +331,7 @@ def wf_settings(settings):
     s.backtest.train_end = TRAIN_END.isoformat()
     s.backtest.min_bucket_events = 2
     s.backtest.min_model_signals = 2
+    s.backtest.horizon_days = 120
     return s
 
 
@@ -331,6 +351,11 @@ def test_walk_forward_pass2_uses_pass1_fit_and_oos_metrics(wf_settings, monkeypa
             for d in P1_DATES:
                 _write_rows(store, run_id, d, "AAA", 70.0, 100.0, 0.30,
                             {"dcf": 100.0, "graham": 200.0})
+            # CCC: gate events and "late" signals that only resolve after train_end
+            for d in LATE_DATES:
+                _write_rows(store, run_id, d, "CCC", 50.0, 100.0, 0.50, {"late": 100.0})
+            _write_rows(store, run_id, P1_DATES[0], "BROKEN", 50.0, 100.0, 0.50,
+                        {"dcf": 100.0})
             metrics = {"n_trades": 5, "avg_return": 0.99, "max_drawdown": 0.01}
         else:
             # BBB: consensus 100 at price 50 (mos 0.50); closes reach 100 on 2020-10-01
@@ -338,7 +363,8 @@ def test_walk_forward_pass2_uses_pass1_fit_and_oos_metrics(wf_settings, monkeypa
                 _write_rows(store, run_id, d, "BBB", 50.0, 100.0, 0.50,
                             {"dcf": 100.0, "graham": 300.0})
             metrics = PASS2_METRICS[calib.dte_multiplier]
-        eq = pd.Series([1.0, 1.0], index=[start, end])
+        last = end - timedelta(days=2) if start != P1_START else end  # data ends early
+        eq = pd.Series([1.0, 1.0], index=[start, last])
         return BacktestResult(run_id, metrics, pd.DataFrame(), eq)
 
     monkeypatch.setattr(calibrate, "run_backtest", fake_run_backtest)
@@ -354,13 +380,15 @@ def test_walk_forward_pass2_uses_pass1_fit_and_oos_metrics(wf_settings, monkeypa
     p2 = calls[1:]
     assert [c.calib.dte_multiplier for c in p2] == [1.5, 1.75, 2.0]
     assert all((c.start, c.end) == (TRAIN_END + timedelta(days=1), END) for c in p2)
-    # AAA events: 2020-01-02, 02-03, 03-05 -> hit 2020-04-15 -> durations 104, 72, 41
-    k1 = math.log(math.log(100 / 70) / 0.05) / 72
+    # AAA events: 2020-01-02, 02-01, 03-02 -> hit 2020-04-15 -> durations 104, 74, 44
+    k1 = math.log(math.log(100 / 70) / 0.05) / 74
     for c in p2:
         assert c.calib.kappa["Industrials|25-40"] == pytest.approx(k1)
-        assert c.calib.kappa["*|*"] == pytest.approx(k1)
         assert "Energy|40-60" not in c.calib.kappa  # pass-2 data is not in the pass-1 fit
-        # dcf hit 3/3, graham 0/3 -> median 0.5 -> 2.0 and 0.5
+        # CCC events are censored at train_end in the pass-1 fit -> no median
+        assert "Tech|40-60" not in c.calib.kappa
+        # dcf hit 3/3, graham 0/3 -> median 0.5 -> 2.0 and 0.5; the "late" signals'
+        # 120-day windows run past train_end, so the pass-1 fit drops them
         assert c.calib.multipliers == {"dcf": 2.0, "graham": 0.5}
         assert c.calib.gate_passed is False
 
@@ -369,6 +397,9 @@ def test_walk_forward_pass2_uses_pass1_fit_and_oos_metrics(wf_settings, monkeypa
     assert calib.meta["oos_metrics"] == PASS2_METRICS[1.75]
     assert calib.gate_passed is True  # 40 trades, +10%, 10% drawdown
     assert calib.meta["dte_choice_avg_return"] == {"1.5": 0.01, "1.75": 0.10, "2.0": None}
+    assert calib.meta["dte_chosen_on"] == "test window 2020-07-01..2021-06-30"
+    assert calib.meta["last_data_date"] == (END - timedelta(days=2)).isoformat()
+    assert calib.meta["skipped_tickers"] == ["BROKEN"]
     assert calib.meta["train"] == {"start": "2020-01-01", "end": "2020-06-30"}
     assert calib.meta["test"] == {"start": "2020-07-01", "end": "2021-06-30"}
     assert isinstance(calib.meta["git_commit"], str) and calib.meta["git_commit"]
@@ -379,8 +410,15 @@ def test_walk_forward_pass2_uses_pass1_fit_and_oos_metrics(wf_settings, monkeypa
     # (events 2020-08-03, 09-02 -> hit 2020-10-01 -> durations 59, 29 -> median 29)
     assert calib.kappa["Energy|40-60"] == pytest.approx(math.log(math.log(2) / 0.05) / 29)
     assert calib.kappa["Industrials|25-40"] == pytest.approx(k1)
-    # dcf 5/5 hits, graham 0/5 -> same multipliers from the combined signals
-    assert calib.multipliers == {"dcf": 2.0, "graham": 0.5}
+    # re-scored through END: CCC's events (2020-04-01, 05-01) close on 2020-07-20,
+    # after train_end -> observed, durations 110 and 80 -> median 80
+    assert calib.kappa["Tech|40-60"] == pytest.approx(math.log(math.log(2) / 0.05) / 80)
+    # the "late" signals now have full windows and hit; dcf 5/5, graham 0/5, late 2/2
+    # -> median 1.0 -> dcf 1.0, graham 0.5 (clamped), late 1.0
+    assert calib.multipliers == {"dcf": 1.0, "graham": 0.5, "late": 1.0}
+    wf = calibrate.walk_forward_detail(StubProvider, wf_settings, Store(":memory:"), end=END)
+    card = wf.scorecard.set_index("model")
+    assert (card.loc["late", "n_signals"], card.loc["late", "hit_rate"]) == (2, 1.0)
     # the caller's store only gets a log row; no backtest ran in it
     assert stores and all(s is not main_store for s in stores)
     runs = main_store.conn.execute("SELECT kind FROM runs").fetchall()
@@ -414,6 +452,7 @@ def test_walk_forward_end_to_end_with_fake_provider(settings, tmp_path):
     settings.backtest.start = days[0].isoformat()
     settings.backtest.train_end = days[29].isoformat()
     settings.backtest.dte_multiplier_choices = [1.5, 2.0]
+    settings.backtest.horizon_days = 10  # short enough for complete signal windows
     detail = calibrate.walk_forward_detail(lambda: provider(settings), settings,
                                            Store(":memory:"), end=days[-1])
     assert not detail.in_sample.events.empty
