@@ -1,10 +1,13 @@
 """Compare synthetic backtest option prices with real Alpaca daily option bars."""
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 
 import pandas as pd
+
+log = logging.getLogger(__name__)
 
 # Alpaca's historical option bars start in early 2024.
 REAL_DATA_START = date(2024, 2, 1)
@@ -18,16 +21,16 @@ def make_alpaca_bars_fn(secrets) -> BarsFn | None:
     """Real daily-bar lookup over alpaca-py's OptionHistoricalDataClient.
 
     Keys come only from `secrets` (settings/env); returns None when either is absent.
-    alpaca-py is imported lazily so nothing loads (or touches the network) otherwise."""
+    alpaca-py is imported lazily, and the client is built once, only when keys exist."""
     if not secrets.alpaca_key or not secrets.alpaca_secret:
         return None
+    from alpaca.data.historical.option import OptionHistoricalDataClient
+    from alpaca.data.requests import OptionBarsRequest
+    from alpaca.data.timeframe import TimeFrame
+
+    client = OptionHistoricalDataClient(secrets.alpaca_key, secrets.alpaca_secret)
 
     def bars(symbol: str, day: date) -> float | None:
-        from alpaca.data.historical.option import OptionHistoricalDataClient
-        from alpaca.data.requests import OptionBarsRequest
-        from alpaca.data.timeframe import TimeFrame
-
-        client = OptionHistoricalDataClient(secrets.alpaca_key, secrets.alpaca_secret)
         start = datetime.combine(day, datetime.min.time())
         req = OptionBarsRequest(symbol_or_symbols=symbol, timeframe=TimeFrame.Day,
                                 start=start, end=start + timedelta(days=1))
@@ -53,7 +56,11 @@ def synthetic_vs_real(trades: pd.DataFrame, provider, alpaca_bars_fn: BarsFn | N
         day = date.fromisoformat(str(t.entry_date)[:10])
         if day < REAL_DATA_START:
             continue
-        real = alpaca_bars_fn(t.symbol, day)
+        try:
+            real = alpaca_bars_fn(t.symbol, day)
+        except Exception as exc:  # one bad leg must not abort the validation
+            log.warning("real option bar fetch failed for %s on %s: %s", t.symbol, day, exc)
+            continue
         if real is None or real <= 0:
             continue
         synth = float(t.entry_premium)

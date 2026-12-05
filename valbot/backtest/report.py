@@ -1,6 +1,7 @@
 """Markdown backtest report (spec 12): metrics, calibration, scorecard, sensitivity."""
 from __future__ import annotations
 
+import math
 from datetime import date
 from pathlib import Path
 
@@ -57,21 +58,28 @@ def _exits(m: dict | None) -> list[str]:
                   f"{_f(m.get('roll_win_rate'), '{:.1%}')}.", ""]
 
 
-def _bucket_stats(events: pd.DataFrame, calib: Calibration, options_cfg) -> list[dict]:
-    """Per gap bucket: KM median actual days vs the timing model's estimate."""
+def _bucket_stats(events: pd.DataFrame, calib: Calibration, settings) -> list[dict]:
+    """Per gap bucket, out-of-sample: KM median of test-window events (actual) vs the
+    timing model's estimate from the pass-1 kappa (the one the test window ran with)."""
+    meta = calib.meta or {}
+    test_start = (meta.get("test") or {}).get("start")
+    if events.empty or not test_start:
+        return []
+    ev = events[pd.to_datetime(events["as_of"]) >= pd.Timestamp(test_start)]
+    if ev.empty:
+        return []
+    ev = ev.assign(_b=[gap_bucket(m) for m in ev["mos"]])
+    table = {"kappa": meta.get("pass1_kappa") or {}}
     out = []
-    if events.empty:
-        return out
-    ev = events.assign(_b=[gap_bucket(m) for m in events["mos"]])
     for b in BUCKETS:
         g = ev[ev["_b"] == b]
         if g.empty:
             continue
         actual = kaplan_meier_median(g["duration"], g["observed"])
         mos, gap0 = float(g["mos"].median()), float(g["gap0"].median())
-        kappa, src = kappa_for(ALL, mos, {"kappa": calib.kappa}, options_cfg)
-        est = estimate_close_days(1.0, 2.718281828459045 ** gap0, kappa, None, None, None,
-                                  options_cfg).days
+        kappa, src = kappa_for(ALL, mos, table, settings.options)
+        est = estimate_close_days(1.0, math.exp(gap0), kappa, None, None, None,
+                                  settings.options).days
         out.append({"bucket": b, "n": len(g), "actual": actual, "estimated": est, "src": src})
     return out
 
@@ -98,13 +106,18 @@ def _plot_gap(stats: list[dict], path: Path) -> None:
     fig, ax = plt.subplots(figsize=(6, 4))
     if stats:
         xs = range(len(stats))
-        ax.bar([x - 0.2 for x in xs], [s["actual"] or 0 for s in stats], 0.4, label="actual (KM)")
+        known = [x for x in xs if stats[x]["actual"] is not None]
+        ax.bar([x - 0.2 for x in known], [stats[x]["actual"] for x in known], 0.4,
+               label="actual (KM)")
         ax.bar([x + 0.2 for x in xs], [s["estimated"] for s in stats], 0.4, label="estimated")
+        for x in xs:
+            if stats[x]["actual"] is None:
+                ax.annotate("none", (x - 0.2, 0), ha="center", va="bottom")
         ax.set_xticks(list(xs), [s["bucket"] for s in stats])
         ax.legend()
     else:
         ax.text(0.5, 0.5, "no gap events", ha="center", transform=ax.transAxes)
-    ax.set_title("Gap-close time by margin-of-safety bucket")
+    ax.set_title("Gap-close time by margin-of-safety bucket (out-of-sample)")
     ax.set_ylabel("Calendar days")
     fig.tight_layout()
     fig.savefig(path, dpi=100)
@@ -114,14 +127,14 @@ def _plot_gap(stats: list[dict], path: Path) -> None:
 def write_backtest_report(out_dir: Path, results: dict[str, BacktestResult], calib: Calibration,
                           scorecard: pd.DataFrame, events: pd.DataFrame,
                           validation: pd.DataFrame | None, sensitivity: dict[float, dict],
-                          as_of: date | None = None, options_cfg=None) -> Path:
+                          as_of: date | None = None, settings=None) -> Path:
     """Write `<out_dir>/<as_of>/report.md`, `equity.png`, `gap_close.png`; return report path.
 
     `results` keys: "in_sample" (train window) and "out_of_sample" (test window); either
     may be missing. `sensitivity` maps an IV multiplier to that run's metrics dict.
-    `as_of` (default today) names the date folder; `options_cfg` (default settings) feeds
-    the gap-close estimate."""
-    options_cfg = options_cfg or load_settings(env={}).options
+    `as_of` (default today) names the date folder; `settings` (default `load_settings`)
+    supplies the horizon and the timing config."""
+    settings = settings or load_settings(env={})
     folder = Path(out_dir) / (as_of or date.today()).isoformat()
     folder.mkdir(parents=True, exist_ok=True)
     meta = calib.meta or {}
@@ -129,7 +142,7 @@ def write_backtest_report(out_dir: Path, results: dict[str, BacktestResult], cal
     ins = results.get(IN_SAMPLE)
     oos_m = oos.metrics if oos else meta.get("oos_metrics")
     ins_m = ins.metrics if ins else meta.get("in_sample_metrics")
-    stats = _bucket_stats(events, calib, options_cfg)
+    stats = _bucket_stats(events, calib, settings)
     _plot_equity({k: v for k, v in results.items() if v is not None}, folder / "equity.png")
     _plot_gap(stats, folder / "gap_close.png")
 
@@ -153,15 +166,21 @@ def write_backtest_report(out_dir: Path, results: dict[str, BacktestResult], cal
           "optimistic. Average return per trade for every DTE multiplier choice:", ""]
     L += _table(["DTE multiplier", "Avg return"], [[k, _f(v, "{:.1%}")] for k, v in dte.items()]) \
         if dte else [NA, ""]
-    L += ["Pass-1 fit (kappa, model multipliers) excludes signals in the last 548 days of the "
-          "train window, whose outcomes were not yet known.", "",
+    horizon = settings.backtest.horizon_days
+    L += [f"Pass-1 fit: model multipliers exclude signals with incomplete forward windows "
+          f"(the last {horizon} days of the train window), and kappa treats events whose "
+          "outcome was not yet known as censored.", "",
           "## In-sample metrics", ""] + _metrics_table(ins_m)
     L += ["## Equity curve", "", "![equity](equity.png)", "", "## Exits by reason and rolls", ""]
     L += ["Out-of-sample:", ""] + _exits(oos_m) + ["In-sample:", ""] + _exits(ins_m)
-    L += ["## Gap-close times", "", "![gap close](gap_close.png)", ""]
+    L += ["## Gap-close times (out-of-sample)", "", "![gap close](gap_close.png)", "",
+          "Actual = Kaplan-Meier median days to close, from test-window events only. "
+          "Estimated = timing model with the pass-1 kappa (the one the test window ran "
+          "with) at the bucket's median gap; it omits the momentum and volatility "
+          "adjustments.", ""]
     L += _table(["Bucket (MoS %)", "Events", "Actual (KM median, days)", "Estimated (days)",
                  "Kappa source"],
-                [[s["bucket"], s["n"], _f(s["actual"], "{:.0f}"), _f(s["estimated"], "{:.0f}"),
+                [[s["bucket"], s["n"], "none" if s["actual"] is None else f"{s['actual']:.0f}", _f(s["estimated"], "{:.0f}"),
                   s["src"]] for s in stats]) if stats else [f"Gap events {NA}.", ""]
     L += ["## Model scorecard (alone vs. consensus)", ""]
     L += _table(["Model", "Signals", "Hit rate", "Median days to hit"],
@@ -181,7 +200,9 @@ def write_backtest_report(out_dir: Path, results: dict[str, BacktestResult], cal
                   _f(m.get("avg_return"), "{:.1%}"), _f(m.get("total_return"), "{:.1%}"),
                   _f(m.get("max_drawdown"), "{:.1%}")] for k, m in sorted(sensitivity.items())]
                 ) if sensitivity else [f"Sensitivity runs {NA}.", ""]
-    L += ["## Synthetic vs. real option prices", ""]
+    L += ["## Synthetic vs. real option prices", "",
+          "The synthetic entry is the next-open fill; the real price is the daily-bar close "
+          "of the same day, so some difference is expected from timing alone.", ""]
     if validation is None or validation.empty:
         L += [f"Real option prices {NA} (no Alpaca keys, or no trades on/after 2024-02-01).", ""]
     else:
