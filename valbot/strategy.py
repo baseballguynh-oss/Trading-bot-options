@@ -310,14 +310,18 @@ def run_decisions(as_of: date, provider: DataProvider, store: Store, settings: S
 def execute(as_of: date, provider: DataProvider, broker: Broker, store: Store,
             settings: Settings, allow_orders: bool,
             quote_fn: Callable[[OptionContract, date], OptionQuote | None] | None = None,
-            kill: bool = False, flatten: bool = False) -> list[Fill]:
+            kill: bool = False, flatten: bool = False,
+            intents_from: date | None = None) -> list[Fill]:
     """Submit the day's pending intents (sells first) and apply the resulting fills.
 
+    `intents_from` picks the pending intents of an earlier day (decided after that
+    day's close) to execute on `as_of`; quotes, fills and positions are dated `as_of`.
     Only intents still 'pending' are processed, so a rerun never resubmits. Unfilled
     orders are left open; the caller cancels them at day end. A submit that raises
     cancels that intent (no retry, so no duplicate) and records an "error" decision."""
     quote_fn = quote_fn or provider.quote
-    pending = sorted(store.pending_intents(as_of), key=lambda i: i.side != "sell")
+    pending = sorted(store.pending_intents(intents_from or as_of),
+                     key=lambda i: i.side != "sell")
     submitted: dict[int, OrderIntent] = {}
 
     def refuse(it: OrderIntent, status: str, reason: str) -> None:

@@ -1,0 +1,159 @@
+from datetime import date, timedelta
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from tests.fakes import FakeProvider, make_closes, peer_snapshots
+from valbot.backtest.engine import BacktestResult, compute_metrics, run_backtest
+from valbot.broker.base import limit_price
+from valbot.config import load_settings
+from valbot.store import Store
+from valbot.strategy import Calibration
+
+START = date(2025, 1, 6)  # a Monday
+N_DAYS = 60
+TICKERS = ("P", "Q", "CHEAP")
+
+
+@pytest.fixture
+def settings():
+    s = load_settings(env={})
+    s.options.mc_paths = 500
+    return s
+
+
+@pytest.fixture
+def store():
+    s = Store(":memory:")
+    yield s
+    s.close()
+
+
+def _days(n=N_DAYS):
+    return [d.date() for d in pd.bdate_range(START, periods=n)]
+
+
+def _scripted(hist_last: float, path: list[float], seed: int) -> pd.Series:
+    """~300 days of random-walk history ending the business day before START, then
+    the scripted daily closes (a tiny alternating wiggle keeps realized vol non-zero)."""
+    hist = make_closes(hist_last, START - timedelta(days=3), n=300, vol=0.60, seed=seed)
+    wiggle = [1.0 + (0.002 if i % 2 else -0.002) for i in range(len(path))]
+    tail = pd.Series([p * w for p, w in zip(path, wiggle)], index=_days(len(path)))
+    return pd.concat([hist, tail])
+
+
+def market(open_mult: float = 1.0) -> tuple[dict, dict, dict]:
+    """P and Q stay near fair value; CHEAP (consensus ~148) sits at 93 for 10 days,
+    climbs to 165 by day 40 and stays there. SPY defines the trading days."""
+    snaps = {t: s for t, s in peer_snapshots().items() if t in TICKERS}
+    rise = [93.0] * 10 + list(np.linspace(93.0, 165.0, 31))[1:] + [165.0] * 20
+    closes = {
+        "P": _scripted(102.0, [102.0] * N_DAYS, 1),
+        "Q": _scripted(111.0, [111.0] * N_DAYS, 2),
+        "CHEAP": _scripted(93.0, rise, 3),
+        "SPY": pd.Series([500.0] * N_DAYS, index=_days()),
+    }
+    opens = {t: s * open_mult for t, s in closes.items()}
+    return snaps, closes, opens
+
+
+def provider(settings, open_mult: float = 1.0) -> FakeProvider:
+    snaps, closes, opens = market(open_mult)
+    return FakeProvider(START, settings.backtest, snaps=snaps, closes=closes, opens=opens)
+
+
+def run(settings, store, p=None, seed=42, n=N_DAYS) -> BacktestResult:
+    p = p or provider(settings)
+    days = _days(n)
+    return run_backtest(p, settings, Calibration.default(), days[0], days[-1], store, seed=seed)
+
+
+# ---- metrics --------------------------------------------------------------
+
+def test_metrics_hand_example():
+    trades = pd.DataFrame({
+        "return_pct": [0.5, -0.5, 1.0, -0.2],
+        "exit_reason": ["target", "premium_stop", "target", "backtest_end"],
+        "days_held": [10, 20, 30, 40],
+        "rolls": [0, 0, 1, 0],
+    })
+    idx = [date(2024, 1, 1), date(2024, 7, 1), date(2025, 1, 1), date(2026, 1, 1)]
+    equity = pd.Series([100.0, 120.0, 90.0, 135.0], index=idx)
+    m = compute_metrics(trades, equity)
+    assert m["n_trades"] == 4
+    assert m["win_rate"] == pytest.approx(0.5)
+    assert m["avg_return"] == pytest.approx(0.2)
+    assert m["median_return"] == pytest.approx(0.15)
+    assert m["max_drawdown"] == pytest.approx(0.25)
+    assert m["total_return"] == pytest.approx(0.35)
+    years = (idx[-1] - idx[0]).days / 365.25
+    assert m["cagr"] == pytest.approx(1.35 ** (1 / years) - 1)
+    assert m["avg_days_held"] == pytest.approx(25.0)
+    assert m["exits_by_reason"] == {"target": 2, "premium_stop": 1, "backtest_end": 1}
+    assert m["rolls"] == 1
+    assert m["roll_win_rate"] == pytest.approx(1.0)
+
+
+def test_metrics_empty():
+    m = compute_metrics(pd.DataFrame(columns=["return_pct"]), pd.Series(dtype=float))
+    assert m["n_trades"] == 0 and m["exits_by_reason"] == {} and m["rolls"] == 0
+    assert m["roll_win_rate"] is None
+
+
+# ---- engine ---------------------------------------------------------------
+
+def test_engine_end_to_end_tiny(settings, store):
+    res = run(settings, store)
+    assert isinstance(res.run_id, int)
+    assert len(res.trades) == 1
+    t = res.trades.iloc[0]
+    assert t["ticker"] == "CHEAP"
+    assert t["exit_reason"] == "target"
+    assert t["return_pct"] > 0
+    assert res.metrics["n_trades"] == 1
+    assert res.metrics["exits_by_reason"] == {"target": 1}
+    assert res.metrics["avg_return"] > 0
+    curve = store.equity_curve()
+    assert list(curve.index) == _days()
+    assert list(res.equity.index) == _days()
+    assert store.open_positions() == []
+    assert res.equity.iloc[-1] > settings.backtest.initial_equity
+
+
+def test_next_day_execution(settings, store):
+    # Opens are 3% above closes, so open- and close-priced quotes differ.
+    p = provider(settings, open_mult=1.03)
+    run(settings, store, p=p, n=5)
+    pos = store.get_position(1)
+    assert pos is not None
+    d0, d1 = _days(2)
+    intent = store.get_intent(1)
+    assert intent.as_of == d0 and intent.kind == "entry"
+    assert pos.entry_date == d1
+    expected = limit_price(p.open_quote(pos.contract, d1), "buy", settings.options)
+    assert pos.entry_premium == pytest.approx(expected)
+    for wrong in (p.quote(pos.contract, d1), p.quote(pos.contract, d0),
+                  p.open_quote(pos.contract, d0)):
+        assert pos.entry_premium != pytest.approx(limit_price(wrong, "buy", settings.options))
+
+
+def test_open_positions_closed_at_end(settings, store):
+    res = run(settings, store, n=5)
+    assert store.open_positions() == []
+    assert len(res.trades) == 1
+    assert res.trades.iloc[0]["exit_reason"] == "backtest_end"
+    assert res.metrics["exits_by_reason"] == {"backtest_end": 1}
+    last = _days(5)[-1]
+    assert res.trades.iloc[0]["exit_date"] == last.isoformat()
+
+
+def test_engine_deterministic(settings):
+    a, b = Store(":memory:"), Store(":memory:")
+    try:
+        m1 = run(settings, a, n=15).metrics
+        m2 = run(settings, b, n=15).metrics
+    finally:
+        a.close()
+        b.close()
+    assert m1 == m2

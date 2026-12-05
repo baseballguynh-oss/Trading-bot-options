@@ -87,3 +87,22 @@ def test_missing_quote_marks_last_known_mid():
 def test_submit_requires_intent_id():
     with pytest.raises(ValueError):
         broker(quote()).submit(intent(id=None))
+
+
+def test_sell_more_than_held_fills_only_held_qty():
+    b = broker(quote())
+    b.submit(intent(qty=2, id=1))
+    b.poll_fills()
+    b.submit(intent("sell", qty=5, limit=4.0, id=2))
+    f = b.poll_fills()
+    assert [(x.intent_id, x.filled_qty) for x in f] == [(2, 2)]
+    acct = b.account()
+    assert acct.cash == pytest.approx(10_000 - 820 - 1.30 + 800 - 1.30)
+    assert acct.equity == pytest.approx(acct.cash)
+
+
+def test_sell_with_nothing_held_does_not_fill():
+    b = broker(quote())
+    b.submit(intent("sell", qty=1, limit=4.0))
+    assert b.poll_fills() == []
+    assert b.account().cash == 10_000

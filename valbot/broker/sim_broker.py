@@ -19,12 +19,15 @@ class SimBroker:
         fee_per_contract: float,
         starting_cash: float,
         fill_ratio_fn: Callable[[OrderIntent], float] | None = None,
+        held: dict[OptionContract, int] | None = None,
     ):
+        """`held` seeds contracts already owned (e.g. positions opened elsewhere);
+        sells are filled only up to the held quantity."""
         self._quote_fn = quote_fn
         self._fee = fee_per_contract
         self._cash = starting_cash
         self._fill_ratio_fn = fill_ratio_fn
-        self._held: dict[OptionContract, int] = {}
+        self._held: dict[OptionContract, int] = {c: q for c, q in (held or {}).items() if q > 0}
         self._last_mid: dict[OptionContract, float] = {}
         self._fills: list[Fill] = []
         self._open: dict[str, tuple[OrderIntent, int]] = {}
@@ -49,6 +52,8 @@ class SimBroker:
         if crosses:
             ratio = 1.0 if self._fill_ratio_fn is None else self._fill_ratio_fn(intent)
             qty = math.floor(intent.qty * min(max(ratio, 0.0), 1.0))
+            if intent.side == "sell":  # never sell what is not held (no unbacked cash)
+                qty = min(qty, self._held.get(intent.contract, 0))
         if qty > 0:
             notional = intent.limit_price * MULTIPLIER * qty
             fees = self._fee * qty

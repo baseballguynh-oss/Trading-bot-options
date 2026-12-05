@@ -238,10 +238,12 @@ class CountingBroker:
         self.inner.cancel_open()
 
 
-def _broker(provider, settings, fill_ratio=None):
+def _broker(provider, settings, fill_ratio=None, store=None):
+    """A SimBroker that holds the store's open positions (sells are capped at holdings)."""
+    held = {p.contract: p.qty for p in store.open_positions()} if store is not None else None
     return CountingBroker(SimBroker(lambda c: provider.quote(c, AS_OF),
                                     settings.backtest.fee_per_contract, 100_000.0,
-                                    fill_ratio_fn=fill_ratio))
+                                    fill_ratio_fn=fill_ratio, held=held))
 
 
 def _save(store, **kw):
@@ -299,7 +301,7 @@ def test_execute_kill_blocks_everything_and_flatten_sells_only(provider, store, 
     buy = _save(store)
     sell = _save(store, ticker="T", side="sell", kind="exit", qty=3, position_id=pid,
                  contract=OptionContract("T", date(2025, 8, 15), 125.0), reason="flatten")
-    broker = _broker(provider, settings)
+    broker = _broker(provider, settings, store=store)
     execute(AS_OF, provider, broker, store, settings, allow_orders=True, kill=True)
     assert broker.submitted == []
     assert _status(store, buy.id) == "blocked" and _status(store, sell.id) == "blocked"
@@ -327,7 +329,7 @@ def test_execute_sells_before_buys(provider, store, settings):
     buy = _save(store)
     sell = _save(store, ticker="T", side="sell", kind="exit", qty=3, position_id=pid,
                  contract=OptionContract("T", date(2025, 8, 15), 125.0), reason="target")
-    broker = _broker(provider, settings)
+    broker = _broker(provider, settings, store=store)
     execute(AS_OF, provider, broker, store, settings, allow_orders=True)
     assert broker.submitted == [sell.id, buy.id]
     closed = store.closed_trades()
@@ -347,7 +349,7 @@ def test_execute_partial_sell_reduces_position(provider, store, settings):
     pid = store.open_position(_position("T", date(2025, 8, 15), 125.0, qty=4))
     sell = _save(store, ticker="T", side="sell", kind="exit", qty=4, position_id=pid,
                  contract=OptionContract("T", date(2025, 8, 15), 125.0), reason="target")
-    broker = _broker(provider, settings, fill_ratio=lambda i: 0.5)
+    broker = _broker(provider, settings, fill_ratio=lambda i: 0.5, store=store)
     execute(AS_OF, provider, broker, store, settings, allow_orders=True)
     assert _status(store, sell.id) == "partial"
     (pos,) = store.open_positions()
@@ -364,7 +366,7 @@ def test_execute_roll_in_carries_first_entry_date(provider, store, settings):
     new_c = OptionContract("CHEAP", date(2026, 1, 16), 90.0)
     rin = _save(store, side="buy", kind="roll_in", qty=2, position_id=pid, contract=new_c,
                 reason="roll")
-    broker = _broker(provider, settings)
+    broker = _broker(provider, settings, store=store)
     execute(AS_OF, provider, broker, store, settings, allow_orders=True)
     assert broker.submitted == [out.id, rin.id]
     (pos,) = store.open_positions()
