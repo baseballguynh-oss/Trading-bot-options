@@ -153,7 +153,15 @@ def run_backtest(provider, settings: Settings, calib: Calibration, start: date, 
 def _close_all(day: date, provider, broker: SimBroker, store: Store, settings: Settings,
                pricing: _Pricing) -> None:
     """Sell every open position at `day`'s close; one with no quote (or no fill) is
-    closed at its last known mark (0 if it was never marked)."""
+    closed at its last known mark (0 if it was never marked). A buy still pending for
+    `day` (a roll_in released by a roll_out that filled at today's open) is cancelled:
+    no position is opened on the final day."""
+    for it in store.pending_intents(day):
+        if it.side == "buy":
+            store.mark_intent(it.id, "cancelled")
+            store.save_decision(None, day, it.ticker, "cancelled",
+                                f"{END_REASON}: no new position on the final day",
+                                {"intent_id": it.id, "kind": it.kind})
     for pos in store.open_positions():
         q = provider.quote(pos.contract, day)
         # limit is a placeholder: execute re-prices from the close quote

@@ -233,3 +233,23 @@ def test_end_without_quote_closes_at_last_mark(settings, store):
     pos = store.get_position(t.id)
     # the last mark seen is the final day's open quote (used at the open execution)
     assert t.exit_price == pytest.approx(p.open_quote(pos.contract, days[-1]).mid)
+
+
+def test_final_close_never_buys_a_released_roll_in(settings, store):
+    """A roll_out filling at the final day's open releases its roll_in dated that day;
+    the closing step must not buy it (no new position on the last day)."""
+    from valbot.backtest.engine import _close_all, _Pricing
+    from valbot.broker.sim_broker import SimBroker
+    from valbot.options.chain import OptionContract
+    from valbot.orders import OrderIntent
+    p = provider(settings)
+    day = _days(5)[-1]
+    c = OptionContract("CHEAP", date(2026, 1, 16), 90.0)
+    iid = store.save_intent(day, OrderIntent(day, "CHEAP", "buy", c, 1, 5.0, "roll",
+                                             "roll_in", position_id=1))
+    pricing = _Pricing(p)
+    pricing.day = day
+    broker = SimBroker(pricing.quote, 0.65, 100_000.0)
+    _close_all(day, p, broker, store, settings, pricing)
+    assert store.open_positions() == [] and store.closed_trades().empty
+    assert store.intent_status(iid) == "cancelled"
