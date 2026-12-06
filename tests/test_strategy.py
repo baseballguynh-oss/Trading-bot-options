@@ -280,7 +280,11 @@ def test_execute_is_idempotent_per_day(provider, store, settings):
     assert pos.entry_spot == pytest.approx(93.0)
     # limit was recomputed from the fresh quote (mid + 25% of spread), not the stale 0.01
     q = provider.quote(it.contract, AS_OF)
-    assert pos.entry_premium == pytest.approx(q.mid + 0.25 * (q.ask - q.bid))
+    from valbot.broker.base import round_to_tick
+    limit = round_to_tick(q.mid + 0.25 * (q.ask - q.bid), "buy")  # on the exchange tick
+    assert limit >= q.mid + 0.25 * (q.ask - q.bid)
+    assert pos.entry_premium == limit
+    assert store.get_intent(it.id).limit_price == limit  # the store records what was sent
 
 
 def test_rerun_decisions_same_day_creates_no_duplicate(provider, store, settings):

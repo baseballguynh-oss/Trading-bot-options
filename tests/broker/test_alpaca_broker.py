@@ -125,7 +125,7 @@ def test_submit_builds_limit_day_order(client_cls):
     assert req.qty == 3
     assert req.side == OrderSide.BUY
     assert req.time_in_force == TimeInForce.DAY
-    assert req.limit_price == 4.10
+    assert req.limit_price == 4.15  # buy >= $3: rounded UP to the $0.05 tick
     assert req.client_order_id == "valbot-20261204-7"
     assert req.position_intent == PositionIntent.BUY_TO_OPEN
 
@@ -138,7 +138,7 @@ def test_submit_sell_side_and_requires_intent_id(client_cls):
     (req,), _ = client.submit_order.call_args
     assert req.side == OrderSide.SELL
     assert req.position_intent == PositionIntent.SELL_TO_CLOSE
-    assert req.limit_price == 4.0
+    assert req.limit_price == 3.95  # sell >= $3: rounded DOWN to the $0.05 tick
     with pytest.raises(ValueError, match="intent.id"):
         b.submit(intent(id=None))
 

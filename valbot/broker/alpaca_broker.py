@@ -15,7 +15,7 @@ from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import OrderSide, PositionIntent, QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import GetOrdersRequest, LimitOrderRequest
 
-from valbot.broker.base import Account
+from valbot.broker.base import Account, round_to_tick
 from valbot.config import Settings
 from valbot.orders import Fill, OrderIntent
 from valbot.risk import assert_live_allowed
@@ -23,7 +23,6 @@ from valbot.risk import assert_live_allowed
 log = logging.getLogger(__name__)
 
 CLIENT_ORDER_PREFIX = "valbot-"
-PRICE_DECIMALS = 2
 ORDERS_PAGE_LIMIT = 500   # most recent orders read per poll (Alpaca's maximum)
 
 
@@ -92,7 +91,7 @@ class AlpacaBroker:
             position_intent=(PositionIntent.BUY_TO_OPEN if intent.side == "buy"
                              else PositionIntent.SELL_TO_CLOSE),
             time_in_force=TimeInForce.DAY,
-            limit_price=round(intent.limit_price, PRICE_DECIMALS),
+            limit_price=round_to_tick(intent.limit_price, intent.side),
             client_order_id=client_order_id(intent))
         return str(self.client.submit_order(req).id)
 

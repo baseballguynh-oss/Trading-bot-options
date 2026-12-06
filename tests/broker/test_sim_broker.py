@@ -106,3 +106,19 @@ def test_sell_with_nothing_held_does_not_fill():
     b.submit(intent("sell", qty=1, limit=4.0))
     assert b.poll_fills() == []
     assert b.account().cash == 10_000
+
+
+# ---- final review I5: option tick sizes ------------------------------------------
+
+@pytest.mark.parametrize("price, side, expected", [
+    (2.343, "buy", 2.35), (2.343, "sell", 2.34),     # below $3: $0.01 ticks
+    (2.35, "buy", 2.35), (2.35, "sell", 2.35),       # already on the grid (float noise)
+    (2.991, "buy", 3.00),
+    (3.12, "buy", 3.15), (3.12, "sell", 3.10),       # $3 and above: $0.05 ticks
+    (3.00, "buy", 3.00), (3.00, "sell", 3.00),
+    (4.10, "buy", 4.10), (4.1049, "buy", 4.15), (3.996, "sell", 3.95),
+    (12.30, "sell", 12.30), (0.004, "sell", 0.01),  # a sell never goes below one tick
+])
+def test_round_to_tick(price, side, expected):
+    from valbot.broker.base import round_to_tick
+    assert round_to_tick(price, side) == expected

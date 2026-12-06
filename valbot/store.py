@@ -242,6 +242,12 @@ class Store:
         self.conn.execute("UPDATE intents SET qty=? WHERE id=?", (qty, intent_id))
         self.conn.commit()
 
+    def set_intent_limit(self, intent_id: int, limit_price: float) -> None:
+        """The limit actually sent (re-priced and tick-rounded at execution)."""
+        self.conn.execute("UPDATE intents SET limit_price=? WHERE id=?",
+                          (limit_price, intent_id))
+        self.conn.commit()
+
     def mark_intent(self, intent_id: int, status: str, order_id: str | None = None) -> None:
         if status not in _STATUSES:
             raise ValueError(f"unknown intent status {status!r}")

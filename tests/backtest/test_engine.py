@@ -6,7 +6,7 @@ import pytest
 
 from tests.fakes import FakeProvider, make_closes, peer_snapshots
 from valbot.backtest.engine import BacktestResult, compute_metrics, run_backtest
-from valbot.broker.base import limit_price
+from valbot.broker.base import limit_price, round_to_tick
 from valbot.config import load_settings
 from valbot.store import Store
 from valbot.strategy import Calibration
@@ -163,11 +163,12 @@ def test_next_day_execution(settings, store):
     intent = store.get_intent(1)
     assert intent.as_of == d0 and intent.kind == "entry"
     assert pos.entry_date == d1
-    expected = limit_price(p.open_quote(pos.contract, d1), "buy", settings.options)
-    assert pos.entry_premium == pytest.approx(expected)
+    def tick_limit(q):  # execution re-prices, then rounds a buy up to the exchange tick
+        return round_to_tick(limit_price(q, "buy", settings.options), "buy")
+    assert pos.entry_premium == pytest.approx(tick_limit(p.open_quote(pos.contract, d1)))
     for wrong in (p.quote(pos.contract, d1), p.quote(pos.contract, d0),
                   p.open_quote(pos.contract, d0)):
-        assert pos.entry_premium != pytest.approx(limit_price(wrong, "buy", settings.options))
+        assert pos.entry_premium != pytest.approx(tick_limit(wrong))
 
 
 def test_open_positions_closed_at_end(settings, store):

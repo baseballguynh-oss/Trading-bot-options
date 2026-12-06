@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from valbot.broker.base import Account, Broker, limit_price
+from valbot.broker.base import Account, Broker, limit_price, round_to_tick
 from valbot.config import Settings
 from valbot.consensus import (
     Consensus,
@@ -296,7 +296,8 @@ def _manage_one(pos, as_of, provider, store, settings, calib, rng, account, valu
         return []
 
     # Placeholder limit when unquoted (flatten); execute re-quotes before submitting.
-    sell_limit = limit_price(quote, "sell", settings.options) if quote is not None else 0.0
+    sell_limit = (round_to_tick(limit_price(quote, "sell", settings.options), "sell")
+                  if quote is not None else 0.0)
 
     def sell(kind: str, reason: str) -> OrderIntent:
         return _save(store, OrderIntent(as_of, t, "sell", pos.contract, pos.qty, sell_limit,
@@ -405,7 +406,8 @@ def execute(as_of: date, provider: DataProvider, broker: Broker, store: Store,
         elif (q := quote_fn(it.contract, as_of)) is None:
             refuse(it, "cancelled", "no quote at execution")
         else:
-            it.limit_price = limit_price(q, it.side, settings.options)
+            it.limit_price = round_to_tick(limit_price(q, it.side, settings.options), it.side)
+            store.set_intent_limit(it.id, it.limit_price)
             if it.side == "buy":
                 if not acct:
                     acct.append(broker.account())

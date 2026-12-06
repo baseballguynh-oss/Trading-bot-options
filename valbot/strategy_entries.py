@@ -12,7 +12,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-from valbot.broker.base import Account, limit_price
+from valbot.broker.base import Account, limit_price, round_to_tick
 from valbot.config import Settings
 from valbot.consensus import Consensus
 from valbot.data.base import DataProvider
@@ -173,6 +173,6 @@ def select_contract(
     if not allowed:
         return _reject(f"risk: {risk_reason}", d, blocked=True)
 
-    limit = limit_price(q, "buy", opt)
+    limit = round_to_tick(limit_price(q, "buy", opt), "buy")
     d["limit"] = limit
     return ContractPick(q, qty, limit, f"{size_reason}; {sc.reason.split(';')[0]}", d)
