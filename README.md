@@ -6,7 +6,9 @@ EPV, with a reverse DCF as a sanity check). It combines them into a consensus fa
 value with a confidence score. When a stock trades well below that value, it buys a
 call option that expires after the gap is expected to close. The strike is picked by
 expected value. Positions are closed on target, on a broken thesis, at a premium
-stop, or at the hold cap. Each position can roll once. Every decision (buy, skip,
+stop, or at the hold cap. Each position can roll once; the new contract is bought only
+at the session after the old one has sold in full, so a roll never leaves two
+positions open. Every decision (buy, skip,
 sell, roll, N/A model) is stored with a plain-language reason. A daily Markdown
 summary explains what the bot did and why.
 
@@ -65,15 +67,16 @@ pytest -q
    under `reports/backtest/<date>/report.md`. The first run downloads a lot of data
    and takes hours. Later runs reuse the cache in `data/cache/`.
 2. **Read the report.** Check the gate verdict, the out-of-sample metrics, the
-   survivorship note and the known limitations. Orders are blocked unless
-   `calibration.json` has `gate_passed: true`.
+   survivorship note and the known limitations. Buys (new entries and the buy leg of
+   a roll) are blocked unless `calibration.json` has `gate_passed: true`. Sells (exits
+   and roll-outs) are never blocked by the gate: closing risk is always allowed.
 3. **Scan:** `valbot scan` (after the close). It values the universe, decides exits,
    rolls and entries, saves them as pending intents, and writes and prints the daily
    summary. **It never places orders.** It works without a passing gate, so you can
    watch what the bot *would* do.
 4. **Trade:** `valbot trade` (next morning, market open). It executes the previous
-   trading day's pending intents as limit orders at live quotes, if the backtest gate
-   allows it.
+   trading day's pending intents as limit orders at live quotes. Buys need a passing
+   backtest gate; sells always go.
 5. **Run:** `valbot run`. This starts the scheduler, which does steps 3-4 every
    trading day by itself.
 
@@ -81,17 +84,18 @@ pytest -q
 
 All commands accept `--config PATH` (a YAML file merged over
 `config/default.yaml`) and `-v` (debug logging). Exit codes: `0` ok, `1` error
-(for example missing keys or email), `2` blocked (backtest gate, live
-confirmation refused, or `--force` in live mode).
+(for example missing keys or email), `2` blocked (buys blocked by the backtest gate,
+live confirmation refused, `--force` in live mode, or a database holding open positions
+or pending intents of the other trading mode).
 
 | Command | What it does |
 |---|---|
 | `valbot scan` | Refreshes EDGAR data for companies with new filings, records the day's fills, values the universe, decides exits/rolls/entries, and saves them as pending intents. Writes `reports/daily/YYYY-MM-DD.md` and prints it. **Never places orders.** |
-| `valbot trade [--force]` | Executes the pending intents of the **previous trading day** (Alpaca calendar), sells first, as DAY limit orders priced from live quotes. Blocked unless the backtest gate passed. `--force` overrides a failed or missing gate **in paper mode only**; the override is stored in `runs` and shown in every daily summary. Intents older than the previous trading day are never executed, so a stale backlog can't trade at old prices. Fills are recorded first. A sell for a position that is already closed is dropped, and a sell is never larger than the open quantity minus the bot's other working sells. Does nothing on a market holiday. |
+| `valbot trade [--force]` | Executes the pending intents of the **previous trading day** (Alpaca calendar), sells first, as DAY limit orders priced from live quotes and rounded to the option tick ($0.01 below $3, $0.05 from $3; buys round up, sells down). Buys are blocked unless the backtest gate passed; sells (exits, roll-outs) always execute. Each buy is re-checked at its execution limit: its quantity is capped at the per-trade budget and the risk limits are checked again. `--force` overrides a failed or missing gate **in paper mode only**; the override is stored in `runs` and shown in every daily summary. Intents older than the previous trading day are never executed, so a stale backlog can't trade at old prices. Fills are recorded first. A sell for a position that is already closed is dropped, and a sell is never larger than the open quantity minus the bot's other working sells. Does nothing on a market holiday. |
 | `valbot run [--force]` | Scheduler (America/New_York, Mon-Fri, trading days only per the Alpaca calendar): 07:00 refresh data; 09:45 execute (as `trade`, gate re-checked every day); 16:30 cancel the bot's unfilled orders, record fills, scan, and write the daily summary. |
 | `valbot backtest [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--skip-sensitivity]` | Walk-forward backtest and calibration. Writes `calibration.json` and the report (Markdown + PNG). `--end` defaults to today. Prints a warning when the train window is shorter than 3x the 548-day horizon. The IV-multiplier sensitivity (re-runs of the test window at 0.9 and 1.3) adds about 50% to the runtime; `--skip-sensitivity` leaves it out of the report. |
 | `valbot report [--date YYYY-MM-DD]` | Writes and prints the daily summary for a date (default today) from the local database. |
-| `valbot status` | Mode, kill switch, order gate and open positions. Offline (local database only). |
+| `valbot status` | Mode, kill switch, buy gate and open positions. Offline (local database only). |
 | `valbot kill [--flatten]` | Turns the kill switch on (a `KILL` file in the data dir) and cancels the bot's open orders. Your own orders on the account are left alone. `--flatten` also sells every open position with limit orders. See [Kill switch](#kill-switch). |
 | `valbot unkill` | Clears the kill switch. |
 
@@ -132,10 +136,17 @@ mismatch (for example `ALPACA_PAPER=false` with mode `paper`) fails closed to pa
 An unreadable `ALPACA_PAPER` value is an error. Without a terminal to type into (for
 example a service with no stdin), live mode is refused.
 
-On top of that, live orders still need a passing backtest gate. `--force` is always
+On top of that, live buys still need a passing backtest gate (sells that close risk
+never do). `--force` is always
 refused in live mode. The gate is there because a strategy that does not beat the bar
 on out-of-sample data should not trade real money. The bar is at least 30 trades,
 average return per trade above 0, and max drawdown under 35%.
+
+Every intent and position records the trading mode it was made in. Any command that
+connects to Alpaca (`scan`, `trade`, `run`, `kill`) refuses to run (exit code 2) when
+the database holds open positions or pending intents of the other mode. Close them in
+their own mode first, or point `paths.db` at a separate database per mode. Orders are
+sent as buy-to-open and sell-to-close, so a sell can never open a short.
 
 ## Kill switch
 

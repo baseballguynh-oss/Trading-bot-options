@@ -38,11 +38,11 @@ def _header(as_of: date, store: Store, settings, calib) -> list[str]:
     mode = settings.trading.mode.upper()
     runs = store.runs_for(as_of)
     forced = (not runs.empty) and bool(runs["forced"].astype(bool).any())
-    gate = "PASSED" if calib.gate_passed else "NOT PASSED (orders blocked)"
+    gate = "PASSED" if calib.gate_passed else "NOT PASSED (buys blocked; sells still allowed)"
     lines = [f"# Daily summary {as_of.isoformat()}", "", f"- Mode: **{mode}**",
              f"- Calibration gate: {gate}"]
     if forced:
-        lines.append("- **GATE OVERRIDDEN (--force)**: orders allowed in paper despite the gate")
+        lines.append("- **GATE OVERRIDDEN (--force)**: buys allowed in paper despite the gate")
     return lines + [""]
 
 

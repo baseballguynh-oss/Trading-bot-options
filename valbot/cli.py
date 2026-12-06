@@ -7,8 +7,9 @@ Safety rules enforced here:
   paper unless trading.mode is live AND ALPACA_PAPER=false AND the phrase is typed.
   The broker is built once per process and its client is handed to the data provider,
   so live mode asks for the phrase once.
-- `scan` never submits orders; `trade` and the scheduled execute job place orders only
-  when the backtest gate allows (gate.orders_allowed); `--force` is refused in live mode.
+- `scan` never submits orders; `trade` and the scheduled execute job place buys only
+  when the backtest gate allows (gate.orders_allowed); sells (exits, roll-outs) always
+  go, since closing risk is never gated; `--force` is refused in live mode.
 - The kill switch blocks all new orders. `kill` never consults the backtest gate:
   cancelling orders and flattening (sells only) must always be possible."""
 from __future__ import annotations
@@ -195,7 +196,8 @@ def _trade(settings: Settings, store: Store, broker: AlpacaBroker, force: bool,
     day comes from the Alpaca calendar, so intents older than that (bot down, holiday
     backlog) are never executed at stale prices; nothing runs on a closed day."""
     allowed, reason = orders_allowed(settings, settings.paths.calibration, force)
-    print(f"orders {'allowed' if allowed else 'BLOCKED'}: {reason}")
+    print(f"orders allowed: {reason}" if allowed else
+          f"buys BLOCKED (sells still execute: closing risk is never gated): {reason}")
     prev = previous_trading_day(broker.client, as_of)
     if prev is None:
         print(f"market closed on {as_of}: nothing executed")
@@ -275,8 +277,8 @@ def cmd_run(args, settings: Settings) -> int:
         return EXIT_BLOCKED
     require_email(settings)
     allowed, reason = orders_allowed(settings, settings.paths.calibration, args.force)
-    print(f"orders {'allowed' if allowed else 'BLOCKED'} (re-checked before every execute "
-          f"job): {reason}")
+    print(f"{'orders allowed' if allowed else 'buys BLOCKED (sells still execute)'} "
+          f"(re-checked before every execute job): {reason}")
     store = open_store(settings)
     try:
         # Live mode: the broker's gated client asks for the phrase here, once, before
@@ -414,7 +416,7 @@ def cmd_status(args, settings: Settings) -> int:
     as_of = today(settings)
     lines = [f"Mode: {settings.trading.mode.upper()} (ALPACA_PAPER={paper})",
              f"Kill switch: {'ACTIVE' if kill else 'off'}",
-             f"Orders: {'allowed' if allowed else 'BLOCKED'}: {reason}",
+             f"Buys: {'allowed' if allowed else 'BLOCKED (sells still allowed)'}: {reason}",
              f"Open positions: {len(positions)}/{settings.risk.max_positions}"]
     for p in positions:
         lines.append(f"  {p.contract.symbol} {p.ticker} x{p.qty} entry {p.entry_premium:.2f} "

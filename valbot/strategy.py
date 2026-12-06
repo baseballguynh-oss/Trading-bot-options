@@ -367,6 +367,10 @@ def execute(as_of: date, provider: DataProvider, broker: Broker, store: Store,
             open_intent_ids: Collection[int] | None = None) -> list[Fill]:
     """Submit the day's pending intents (sells first) and apply the resulting fills.
 
+    `allow_orders` is the backtest gate: False blocks buys only; exit, roll_out and
+    flatten sells always go (closing risk is never gated). The kill switch (`kill`
+    without `flatten`) blocks every new order.
+
     `intents_from` picks the pending intents of an earlier day (decided after that
     day's close) to execute on `as_of`; quotes, fills and positions are dated `as_of`.
     Only intents still 'pending' are processed, so a rerun never resubmits. Unfilled
@@ -394,12 +398,12 @@ def execute(as_of: date, provider: DataProvider, broker: Broker, store: Store,
                             {"intent_id": it.id, "kind": it.kind, "side": it.side})
 
     for it in pending:
-        if not allow_orders:
-            refuse(it, "blocked", GATE_BLOCK_REASON)
-        elif kill and not flatten:
+        if kill and not flatten:
             refuse(it, "blocked", KILL_REASON)
         elif flatten and it.side == "buy":
             refuse(it, "blocked", f"{KILL_REASON}: flatten submits sells only")
+        elif not allow_orders and it.side == "buy":
+            refuse(it, "blocked", GATE_BLOCK_REASON)
         elif it.side == "sell" and (dropped := _reconcile_sell(
                 it, store, as_of, set(open_intent_ids or ()) | set(submitted))) is not None:
             refuse(it, "cancelled", dropped)

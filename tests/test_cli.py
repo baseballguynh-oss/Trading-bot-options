@@ -685,3 +685,16 @@ def test_cli_mode_check_counts_pending_intents(tmp_path, env, client, fake, caps
     assert run(paper, "trade", "--force") == 2
     assert "live" in output(capsys)
     client.inst.submit_order.assert_not_called()
+
+
+def test_cli_trade_failed_gate_still_sells(paths, client, fake, capsys):
+    paths.calibration(passed=False)
+    pid = seed_position(paths, "CHEAP", qty=3)
+    sell = seed_intent(paths, side="sell", kind="exit", position_id=pid, qty=3)
+    buy = seed_intent(paths, ticker="P")
+    assert run(paths, "trade") == 2  # buys were blocked
+    reqs = submitted(client)
+    assert [(r.side, r.qty) for r in reqs] == [(OrderSide.SELL, 3)]
+    assert intent_status(paths, sell) == "submitted"
+    assert intent_status(paths, buy) == "blocked"
+    assert "sells still execute" in output(capsys)

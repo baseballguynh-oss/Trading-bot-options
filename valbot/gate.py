@@ -1,8 +1,10 @@
 """Backtest gate before orders (spec §12.2).
 
-Orders are allowed only when calibration.json exists, parses, and has
-`gate_passed: true`. `--force` overrides the gate in paper mode only; in live mode it
-is always refused. Fails closed: anything unreadable means no orders."""
+Buys are allowed only when calibration.json exists, parses, and has
+`gate_passed: true`. The gate never blocks sells (exits, roll-outs, flatten): closing
+risk is never gated (strategy.execute applies it to buys only). `--force` overrides
+the gate in paper mode only; in live mode it is always refused. Fails closed: anything
+unreadable means no buys."""
 from __future__ import annotations
 
 from pathlib import Path

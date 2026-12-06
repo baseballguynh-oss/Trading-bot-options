@@ -829,3 +829,17 @@ def test_universe_failure_still_manages_positions(provider, store, settings):
     assert [(i.side, i.kind, i.position_id) for i in intents] == [("sell", "exit", pid)]
     dec = _decisions(store)
     assert any("universe failed" in r and "EDGAR down" in r for r in dec.reason)
+
+
+# ---- final review minor #4: a failed gate blocks buys only -----------------------
+
+def test_execute_failed_gate_still_sells_but_blocks_buys(provider, store, settings):
+    pid = store.open_position(_position("T", date(2025, 8, 15), 125.0))
+    buy = _save(store)
+    sell = _save(store, ticker="T", side="sell", kind="exit", qty=3, position_id=pid,
+                 contract=OptionContract("T", date(2025, 8, 15), 125.0), reason="target")
+    broker = _broker(provider, settings, store=store)
+    execute(AS_OF, provider, broker, store, settings, allow_orders=False)
+    assert broker.submitted == [sell.id]
+    assert _status(store, sell.id) == "filled" and _status(store, buy.id) == "blocked"
+    assert store.open_positions() == []
