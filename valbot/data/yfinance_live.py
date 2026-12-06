@@ -218,10 +218,18 @@ class LiveProvider:
     # ---- DataProvider ----
 
     def universe(self, as_of: date) -> list[str]:
-        """Today's S&P 500 members minus REITs (by EDGAR SIC)."""
+        """Today's S&P 500 members minus REITs (by EDGAR SIC). A member whose EDGAR
+        lookup fails is logged and dropped for this run (its SIC is unknown, so it might
+        be a REIT); one failure never aborts the scan."""
         out = []
         for t, cik in zip(self._universe()["ticker"], self._universe()["cik"]):
-            if is_reit(self._sic(int(cik))):
+            try:
+                sic = self._sic(int(cik))
+            except Exception as exc:
+                log.warning("%s (CIK %s): EDGAR submissions failed, left out of today's "
+                            "universe: %s: %s", t, cik, type(exc).__name__, exc)
+                continue
+            if is_reit(sic):
                 continue
             out.append(str(t))
         return sorted(out)

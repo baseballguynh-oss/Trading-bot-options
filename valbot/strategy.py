@@ -40,6 +40,7 @@ DEFAULT_DTE_MULTIPLIER = 1.75
 GATE_BLOCK_REASON = "backtest gate not passed"
 KILL_REASON = "kill switch active"
 CONTRACT_MULTIPLIER = 100
+UNIVERSE_TICKER = "*"  # decision row ticker for a failure that is not about one ticker
 
 
 # ---- calibration ------------------------------------------------------------
@@ -116,9 +117,16 @@ def _error(store: Store, run_id, as_of: date, ticker: str, stage: str, exc: Exce
 
 def value_universe(as_of: date, provider: DataProvider, store: Store, settings: Settings,
                    calib: Calibration, run_id: int | None) -> dict[str, TickerValuation]:
-    """Value every ticker once. A failure for one ticker is recorded and skipped."""
+    """Value every ticker once. A failure for one ticker is recorded and skipped; a
+    failure to list the universe is recorded (ticker "*") and yields no valuations, so
+    open positions are still managed (no-valuation rules, ruling R10b)."""
     snaps: dict[str, CompanySnapshot] = {}
-    for t in provider.universe(as_of):
+    try:
+        tickers = provider.universe(as_of)
+    except Exception as exc:
+        _error(store, run_id, as_of, UNIVERSE_TICKER, "universe", exc)
+        return {}
+    for t in tickers:
         try:
             snap = provider.snapshot(t, as_of)
         except Exception as exc:

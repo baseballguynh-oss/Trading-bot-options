@@ -809,3 +809,19 @@ def test_roll_risk_free_lookup_exception_sells(provider, store, settings):
                                account())
     assert [(i.side, i.kind, i.position_id) for i in intents] == [("sell", "exit", pid)]
     assert "no rate" in intents[0].reason
+
+
+# ---- final review I3: a universe failure still manages open positions ------------
+
+def test_universe_failure_still_manages_positions(provider, store, settings):
+    def boom(as_of):
+        raise ConnectionError("EDGAR down")
+    provider.universe = boom
+    pid = store.open_position(_position("T", MARCH_EXPIRY, 125.0, entry_premium=1.0,
+                                        entry_spot=110.0))
+    assert value_universe(AS_OF, provider, store, settings, Calibration.default(), None) == {}
+    intents = run_decisions(AS_OF, provider, store, settings, Calibration.default(), rng(),
+                            account(), kill=False)
+    assert [(i.side, i.kind, i.position_id) for i in intents] == [("sell", "exit", pid)]
+    dec = _decisions(store)
+    assert any("universe failed" in r and "EDGAR down" in r for r in dec.reason)

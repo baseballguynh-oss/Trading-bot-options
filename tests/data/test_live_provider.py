@@ -141,6 +141,22 @@ def test_universe_drops_reits():
     assert provider(FakeYF({}), edgar=Edgar(), universe=uni).universe(TODAY) == ["ACME"]
 
 
+def test_universe_drops_a_ticker_whose_edgar_lookup_fails(caplog):
+    """One EDGAR failure must not abort the scan: the ticker is dropped (its SIC is
+    unknown, so it could be a REIT) and logged; the others stay."""
+    class Edgar(FakeEdgar):
+        def submissions(self, cik):
+            if cik == 5678:
+                raise ConnectionError("EDGAR 503")
+            return {"sic": "3571"}
+    uni = pd.DataFrame({"ticker": ["ACME", "BAD", "ZED"], "name": ["a", "b", "z"],
+                        "cik": [1234, 5678, 9999]})
+    with caplog.at_level("WARNING"):
+        got = provider(FakeYF({}), edgar=Edgar(), universe=uni).universe(TODAY)
+    assert got == ["ACME", "ZED"]
+    assert "BAD" in caplog.text and "EDGAR 503" in caplog.text
+
+
 # ---- rates / calendar ---------------------------------------------------------
 
 def test_risk_free_from_tnx():
