@@ -786,3 +786,26 @@ def test_execute_risk_check_counts_buys_sent_earlier_in_the_call(provider, store
     assert [i.id for i in broker.sent] == [first.id]
     assert _status(store, second.id) == "cancelled"
     assert "sector cap" in _decisions(store).reason.iloc[-1]
+
+
+# ---- final review I2: a failing roll selection still exits near expiry -----------
+
+def test_roll_selection_exception_sells_instead_of_stranding(settings, store):
+    p = FakeProvider(AS_OF, settings.backtest, raise_on={"option_chain": {"CHEAP"}})
+    pid = store.open_position(_position("CHEAP", MARCH_EXPIRY, 90.0))
+    intents = manage_positions(AS_OF, p, store, settings, Calibration.default(), rng(),
+                               account())
+    assert [(i.side, i.kind, i.position_id) for i in intents] == [("sell", "exit", pid)]
+    assert intents[0].reason.startswith("roll not possible: ")
+    assert "fake option_chain failure" in intents[0].reason
+
+
+def test_roll_risk_free_lookup_exception_sells(provider, store, settings):
+    def boom(as_of):
+        raise LookupError("no rate")
+    provider.risk_free = boom
+    pid = store.open_position(_position("CHEAP", MARCH_EXPIRY, 90.0))
+    intents = manage_positions(AS_OF, provider, store, settings, Calibration.default(), rng(),
+                               account())
+    assert [(i.side, i.kind, i.position_id) for i in intents] == [("sell", "exit", pid)]
+    assert "no rate" in intents[0].reason

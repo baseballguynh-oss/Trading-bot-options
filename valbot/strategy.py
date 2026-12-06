@@ -307,11 +307,16 @@ def _manage_one(pos, as_of, provider, store, settings, calib, rng, account, valu
         return [sell("exit", reason)]
 
     held_days = (as_of - pos.first_entry_date).days
-    pick = select_contract(
-        as_of, t, pos.sector, spot, c, tv.gate.margin_of_safety, provider, store, settings,
-        calib, rng, account, state, stats,
-        max_dte=settings.exits.max_hold_days - held_days, is_roll=True, kill=kill,
-        outgoing_position_id=pos.id)
+    try:  # chain, rates, kappa, MC: any failure must still let the position exit
+        pick = select_contract(
+            as_of, t, pos.sector, spot, c, tv.gate.margin_of_safety, provider, store,
+            settings, calib, rng, account, state, stats,
+            max_dte=settings.exits.max_hold_days - held_days, is_roll=True, kill=kill,
+            outgoing_position_id=pos.id)
+    except Exception as err:
+        reason = f"roll not possible: {type(err).__name__}: {err}"
+        store.save_decision(run_id, as_of, t, "sell", reason, details)
+        return [sell("exit", reason)]
     details["roll"] = pick.details
     if pick.quote is None and pick.blocked and kill:
         store.save_decision(run_id, as_of, t, "blocked", KILL_REASON, details)
