@@ -27,7 +27,7 @@ from valbot.data.base import DataProvider
 from valbot.exits import OpenPosition, decide_exit
 from valbot.options.chain import OptionContract, OptionQuote
 from valbot.orders import Fill, OrderIntent
-from valbot.risk import PortfolioState, PositionView
+from valbot.risk import PortfolioState, PositionView, check_new_trade
 from valbot.store import Store
 from valbot.strategy_entries import MarketStats, select_contract
 from valbot.valuation.analyst import AnalystCheck, analyst_check
@@ -362,11 +362,17 @@ def execute(as_of: date, provider: DataProvider, broker: Broker, store: Store,
     Sells are reconciled against the store first (callers apply fills before calling):
     a sell for a position that is no longer open is dropped, and its qty is capped at
     the open qty minus the unfilled qty of other working sells for that position (the
-    broker's `open_intent_ids` plus sells submitted in this call)."""
+    broker's `open_intent_ids` plus sells submitted in this call).
+
+    Buys are re-checked at the execution limit: qty is capped at the per-trade budget
+    (risk.max_trade_pct of the broker's current equity) and check_new_trade runs
+    against the open positions plus the buys already submitted in this call; a buy
+    that fails either is cancelled with the reason recorded."""
     quote_fn = quote_fn or provider.quote
     pending = sorted(store.pending_intents(intents_from or as_of),
                      key=lambda i: i.side != "sell")
     submitted: dict[int, OrderIntent] = {}
+    acct: list[Account] = []  # fetched once, at the first buy
 
     def refuse(it: OrderIntent, status: str, reason: str) -> None:
         store.mark_intent(it.id, status)
@@ -387,6 +393,13 @@ def execute(as_of: date, provider: DataProvider, broker: Broker, store: Store,
             refuse(it, "cancelled", "no quote at execution")
         else:
             it.limit_price = limit_price(q, it.side, settings.options)
+            if it.side == "buy":
+                if not acct:
+                    acct.append(broker.account())
+                dropped = _recheck_buy(it, store, settings, acct[0], submitted, as_of, kill)
+                if dropped is not None:
+                    refuse(it, "cancelled", dropped)
+                    continue
             try:
                 order_id = broker.submit(it)
             except Exception as exc:  # one rejected order must not stop the others
@@ -401,6 +414,36 @@ def execute(as_of: date, provider: DataProvider, broker: Broker, store: Store,
     fills = broker.poll_fills()
     apply_fills(fills, store, as_of, submitted, provider)
     return fills
+
+
+def _recheck_buy(it: OrderIntent, store: Store, settings: Settings, account: Account,
+                 submitted: dict[int, OrderIntent], as_of: date, kill: bool) -> str | None:
+    """None when the buy may go (qty possibly capped, with a "capped" decision);
+    otherwise why it is dropped."""
+    risk = settings.risk
+    budget = risk.max_trade_pct * account.equity
+    per_contract = it.limit_price * CONTRACT_MULTIPLIER
+    fit = math.floor(budget / per_contract) if per_contract > 0 else 0
+    if fit < 1:
+        return (f"per-trade budget: one contract at limit {it.limit_price:.2f} costs "
+                f"${per_contract:,.0f}, above the {risk.max_trade_pct:.0%} budget of "
+                f"${budget:,.0f}; buy dropped")
+    if it.qty > fit:
+        reason = (f"buy qty capped from {it.qty} to {fit}: per-trade budget ${budget:,.0f} "
+                  f"at limit {it.limit_price:.2f}")
+        it.qty = fit
+        store.set_intent_qty(it.id, fit)
+        store.save_decision(None, as_of, it.ticker, "capped", reason,
+                            {"intent_id": it.id, "kind": it.kind})
+    old = store.get_position(it.position_id) if it.position_id is not None else None
+    sector = it.sector or (old.sector if old else None) or "Unknown"
+    state = _portfolio(store.open_positions(), account)
+    state.positions += [PositionView(b.ticker, b.sector or "Unknown",
+                                     b.limit_price * b.qty * CONTRACT_MULTIPLIER)
+                        for b in submitted.values() if b.side == "buy"]
+    ok, why = check_new_trade(it.ticker, sector, per_contract * it.qty, state, risk,
+                              is_roll=it.kind == "roll_in", kill=kill)
+    return None if ok else f"risk at execution: {why}; buy dropped"
 
 
 def _reconcile_sell(it: OrderIntent, store: Store, as_of: date,

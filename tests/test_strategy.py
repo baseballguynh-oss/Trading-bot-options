@@ -238,11 +238,16 @@ class CountingBroker:
         self.inner.cancel_open()
 
 
+# Execution re-checks the per-trade budget (2% of equity): brokers in the execute tests
+# report enough equity that the few-contract test orders are not capped.
+EXEC_EQUITY = 1_000_000.0
+
+
 def _broker(provider, settings, fill_ratio=None, store=None):
     """A SimBroker that holds the store's open positions (sells are capped at holdings)."""
     held = {p.contract: p.qty for p in store.open_positions()} if store is not None else None
     return CountingBroker(SimBroker(lambda c: provider.quote(c, AS_OF),
-                                    settings.backtest.fee_per_contract, 100_000.0,
+                                    settings.backtest.fee_per_contract, EXEC_EQUITY,
                                     fill_ratio_fn=fill_ratio, held=held))
 
 
@@ -357,7 +362,12 @@ def test_execute_partial_sell_reduces_position(provider, store, settings):
     assert store.closed_trades().empty
 
 
-def test_execute_roll_in_carries_first_entry_date(provider, store, settings):
+def test_execute_roll_in_blocked_while_old_position_still_open(provider, store, settings):
+    """roll_out and roll_in in one session (the roll_in already released): the buy is
+    re-checked after the sell is submitted but before its fill is applied, so the
+    still-open old position blocks it (no second position in the ticker). The roll
+    path itself (deferred roll_in, next-session buy, first_entry_date carried) is
+    covered by test_roll_in_released_when_roll_out_fills_and_executes_next_session."""
     first = date(2024, 9, 3)
     pid = store.open_position(_position("CHEAP", MARCH_EXPIRY, 90.0, first_entry=first,
                                         rolls=0))
@@ -368,11 +378,9 @@ def test_execute_roll_in_carries_first_entry_date(provider, store, settings):
                 reason="roll")
     broker = _broker(provider, settings, store=store)
     execute(AS_OF, provider, broker, store, settings, allow_orders=True)
-    assert broker.submitted == [out.id, rin.id]
-    (pos,) = store.open_positions()
-    assert pos.contract == new_c and pos.qty == 2
-    assert pos.first_entry_date == first and pos.entry_date == AS_OF and pos.rolls == 1
-    assert pos.sector == "Industrials"
+    assert broker.submitted == [out.id]
+    assert _status(store, rin.id) == "cancelled"
+    assert store.open_positions() == []
     assert store.get_position(pid).id == pid  # closed position still retrievable
 
 
@@ -424,7 +432,7 @@ class ScriptedBroker:
         self.submitted: list[int] = []
 
     def account(self):
-        return account()
+        return Account(EXEC_EQUITY, EXEC_EQUITY, EXEC_EQUITY)
 
     def submit(self, intent):
         if intent.id in self.fail_ids:
@@ -721,3 +729,60 @@ def test_no_roll_when_ticker_has_a_newer_rolled_position(provider, store, settin
     mine = [i for i in intents if i.position_id == old]
     assert [(i.side, i.kind) for i in mine] == [("sell", "exit")]
     assert "newer rolled position" in mine[0].reason
+
+
+# ---- final review I1: per-trade budget and risk re-checked at execution ----------
+
+class EquityBroker(RecordingBroker):
+    def __init__(self, equity=100_000.0):
+        super().__init__()
+        self.equity = equity
+
+    def account(self):
+        return Account(equity=self.equity, cash=self.equity, open_equity=self.equity)
+
+
+def test_execute_caps_buy_qty_at_the_per_trade_budget(provider, store, settings):
+    it = _save(store, qty=50, sector="Industrials")
+    broker = EquityBroker()
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True)
+    (sent,) = broker.sent
+    budget = settings.risk.max_trade_pct * 100_000.0
+    expected = int(budget // (sent.limit_price * 100))
+    assert 1 <= sent.qty == expected < 50
+    assert store.get_intent(it.id).qty == expected
+    dec = _decisions(store)
+    assert any("per-trade budget" in r for r in dec[dec.action == "capped"].reason)
+
+
+def test_execute_drops_buy_when_one_contract_exceeds_the_budget(provider, store, settings):
+    it = _save(store, sector="Industrials")
+    broker = EquityBroker(equity=1_000.0)
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True)
+    assert broker.sent == []
+    assert _status(store, it.id) == "cancelled"
+    assert "per-trade budget" in _decisions(store).reason.iloc[-1]
+
+
+def test_execute_drops_buy_failing_the_risk_check(provider, store, settings):
+    store.open_position(_position("CHEAP", date(2025, 9, 19), 90.0, qty=1))
+    it = _save(store, qty=1, sector="Industrials")
+    broker = EquityBroker()
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True)
+    assert broker.sent == []
+    assert _status(store, it.id) == "cancelled"
+    assert "already hold a position in ticker CHEAP" in _decisions(store).reason.iloc[-1]
+
+
+def test_execute_risk_check_counts_buys_sent_earlier_in_the_call(provider, store, settings):
+    # equity 150k: per-trade budget 3000, Industrials sector cap 9% -> 9000; 6000 held.
+    # CHEAP (~1350) fits; T (~2000) alone would fit, but not on top of CHEAP.
+    store.open_position(_position("Q", date(2025, 9, 19), 90.0, qty=12, entry_premium=5.0))
+    first = _save(store, qty=1, sector="Industrials")
+    second = _save(store, ticker="T", qty=1, sector="Industrials",
+                   contract=OptionContract("T", date(2025, 8, 15), 125.0))
+    broker = EquityBroker(equity=150_000.0)
+    execute(AS_OF, provider, broker, store, settings, allow_orders=True)
+    assert [i.id for i in broker.sent] == [first.id]
+    assert _status(store, second.id) == "cancelled"
+    assert "sector cap" in _decisions(store).reason.iloc[-1]
