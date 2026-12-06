@@ -135,3 +135,11 @@ def test_failure_when_nothing_usable(ccfg):
     run = run_of({"dcf": None, "ddm": 10.0})
     r = build_consensus(standard_snap(), run, ccfg, {})
     assert isinstance(r, ConsensusFailure) and r.reason
+
+
+@pytest.mark.parametrize("price, consensus", [
+    (70.0, float("nan")), (float("nan"), 100.0), (70.0, float("inf")),
+    (float("inf"), 100.0), (float("-inf"), 100.0)])
+def test_gate_fails_on_non_finite_values(ccfg, price, consensus):
+    g = trade_gate(price, make_c(consensus=consensus), ccfg)
+    assert not g.passed and "not finite" in g.reason

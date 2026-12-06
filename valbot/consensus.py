@@ -154,6 +154,11 @@ def build_consensus(
 
 
 def trade_gate(price: float, c: Consensus, cfg: ConsensusConfig) -> GateResult:
+    bad = [f"{name} {v} is not finite" for name, v in (("price", price),
+                                                         ("consensus", c.consensus))
+           if not math.isfinite(v)]
+    if bad:
+        return GateResult(False, math.nan, "; ".join(bad))
     mos = (c.consensus - price) / c.consensus
     fails = []
     if c.n_families < cfg.min_families:

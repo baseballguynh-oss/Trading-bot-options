@@ -74,15 +74,17 @@ class Calibration:
         def num_map(key: str) -> dict[str, float]:
             m = data.get(key, {})
             if not isinstance(m, dict) or not all(
-                    isinstance(v, (int, float)) and not isinstance(v, bool) for v in m.values()):
-                raise CalibrationError(f"{path}: {key} must map names to numbers")
+                    isinstance(v, (int, float)) and not isinstance(v, bool)
+                    and math.isfinite(v) for v in m.values()):
+                raise CalibrationError(f"{path}: {key} must map names to finite numbers")
             return {str(k): float(v) for k, v in m.items()}
 
         dte = data.get("dte_multiplier", DEFAULT_DTE_MULTIPLIER)
         gate = data.get("gate_passed", False)
         meta = data.get("meta", {})
-        if not isinstance(dte, (int, float)) or isinstance(dte, bool) or dte <= 0:
-            raise CalibrationError(f"{path}: dte_multiplier must be a positive number")
+        if (not isinstance(dte, (int, float)) or isinstance(dte, bool)
+                or not math.isfinite(dte) or dte <= 0):
+            raise CalibrationError(f"{path}: dte_multiplier must be a positive finite number")
         if not isinstance(gate, bool):
             raise CalibrationError(f"{path}: gate_passed must be true or false")
         if not isinstance(meta, dict):

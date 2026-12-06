@@ -843,3 +843,17 @@ def test_execute_failed_gate_still_sells_but_blocks_buys(provider, store, settin
     assert broker.submitted == [sell.id]
     assert _status(store, sell.id) == "filled" and _status(store, buy.id) == "blocked"
     assert store.open_positions() == []
+
+
+# ---- final review minor #9: non-finite calibration values are rejected ----------
+
+@pytest.mark.parametrize("text", ['{"multipliers": {"dcf": NaN}}',
+                                  '{"kappa": {"*|*": Infinity}}',
+                                  '{"kappa": {"*|*": -Infinity}}',
+                                  '{"dte_multiplier": NaN}',
+                                  '{"dte_multiplier": Infinity}'])
+def test_calibration_load_rejects_non_finite(tmp_path, text):
+    p = tmp_path / "calibration.json"
+    p.write_text(text)
+    with pytest.raises(CalibrationError):
+        Calibration.load(p)
