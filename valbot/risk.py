@@ -21,6 +21,7 @@ class PositionView:
     ticker: str
     sector: str
     premium_cost: float
+    position_id: int | None = None  # None for a planned trade not yet opened
 
 
 @dataclass
@@ -51,18 +52,22 @@ def check_new_trade(
     is_roll: bool = False,
     *,
     kill: bool = False,
-    outgoing_ticker: str | None = None,
+    outgoing_position_id: int | None = None,
 ) -> tuple[bool, str]:
     """Return (allowed, reason). Checks in order: kill, daily loss, one-per-ticker,
-    max positions, sector cap. For a roll, `outgoing_ticker` names the position being
-    replaced; it is excluded from the ticker, count and sector checks."""
+    max positions, sector cap. For a roll, `outgoing_position_id` names the one
+    position being replaced; only it is excluded from the ticker and sector checks
+    (another open position in the same ticker still blocks the roll), and a roll is
+    not counted against max positions."""
     if kill:
         return False, "kill switch is active"
     floor = state.open_equity * (1 - cfg.daily_loss_pct)
     if state.equity <= floor:
         return False, (f"daily loss limit hit: equity ${state.equity:,.0f} <= "
                        f"${floor:,.0f} ({cfg.daily_loss_pct:.0%} below open)")
-    remaining = [p for p in state.positions if not (is_roll and p.ticker == outgoing_ticker)]
+    remaining = [p for p in state.positions
+                 if not (is_roll and outgoing_position_id is not None
+                         and p.position_id == outgoing_position_id)]
     if any(p.ticker == ticker for p in remaining):
         return False, f"already hold a position in ticker {ticker}"
     if not is_roll and len(remaining) >= cfg.max_positions:

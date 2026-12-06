@@ -106,6 +106,7 @@ def select_contract(
     provider: DataProvider, store: Store, settings: Settings, calib, rng: np.random.Generator,
     account: Account, state: PortfolioState, stats: MarketStats, *,
     max_dte: int, is_roll: bool = False, kill: bool = False,
+    outgoing_position_id: int | None = None,
 ) -> ContractPick:
     """Run the §9 contract choice and §11 checks. For a roll, expiries beyond `max_dte`
     are excluded so total holding stays within exits.max_hold_days."""
@@ -167,7 +168,7 @@ def select_contract(
     cost = q.ask * qty * CONTRACT_MULTIPLIER
     allowed, risk_reason = check_new_trade(
         ticker, sector, cost, state, risk, is_roll, kill=kill,
-        outgoing_ticker=ticker if is_roll else None)
+        outgoing_position_id=outgoing_position_id if is_roll else None)
     d["risk"] = {"allowed": allowed, "premium_cost": cost, "reason": risk_reason}
     if not allowed:
         return _reject(f"risk: {risk_reason}", d, blocked=True)

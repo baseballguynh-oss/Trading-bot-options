@@ -150,8 +150,8 @@ def value_universe(as_of: date, provider: DataProvider, store: Store, settings: 
 
 
 def _portfolio(positions: list[OpenPosition], account: Account) -> PortfolioState:
-    views = [PositionView(p.ticker, p.sector, p.entry_premium * p.qty * CONTRACT_MULTIPLIER)
-             for p in positions]
+    views = [PositionView(p.ticker, p.sector, p.entry_premium * p.qty * CONTRACT_MULTIPLIER,
+                          p.id) for p in positions]
     open_eq = account.open_equity if account.open_equity is not None else account.equity
     return PortfolioState(account.equity, open_eq, views)
 
@@ -178,6 +178,13 @@ def scan(as_of: date, provider: DataProvider, store: Store, settings: Settings,
     positions = store.open_positions()
     held = {p.ticker for p in positions}
     state = _portfolio(positions, account)
+    # A roll in flight (roll_in deferred or released, not yet bought) holds its ticker:
+    # its old position may already be sold, but the new leg is still to come.
+    for r in store.roll_ins(("pending", "deferred")):
+        if r.ticker not in held:
+            state.positions.append(PositionView(r.ticker, r.sector or "Unknown",
+                                                r.limit_price * r.qty * CONTRACT_MULTIPLIER))
+        held.add(r.ticker)
     stats = _stats(provider, as_of, valuations)
     intents: list[OrderIntent] = []
     for t in sorted(valuations):
@@ -213,7 +220,8 @@ def scan(as_of: date, provider: DataProvider, store: Store, settings: Settings,
         reason = (f"buy {pick.qty} {pick.quote.contract.symbol} limit {pick.limit:.2f}: "
                   f"{gate.reason}; {pick.reason}")
         intents.append(_save(store, OrderIntent(as_of, t, "buy", pick.quote.contract,
-                                                pick.qty, pick.limit, reason, "entry")))
+                                                pick.qty, pick.limit, reason, "entry",
+                                                sector=tv.snap.sector)))
         state.positions.append(PositionView(t, tv.snap.sector, pick.cost))
         store.save_decision(run_id, as_of, t, "buy", reason, details)
     return intents
@@ -228,7 +236,19 @@ def manage_positions(as_of: date, provider: DataProvider, store: Store, settings
                      kill: bool = False) -> list[OrderIntent]:
     """Apply decide_exit to each open position; a roll yields roll_out + roll_in.
     A held ticker without today's valuation is carried ("no valuation today"); with the
-    kill switch on, a would-be roll is blocked (exits still run)."""
+    kill switch on, a would-be roll is blocked (exits still run).
+
+    The roll_in is saved 'deferred': it is never submitted until its roll_out has
+    filled in full (apply_fills then releases it for the next session). A roll_in
+    still deferred from an earlier day means its roll_out did not fully fill: it is
+    cancelled here and the position is re-evaluated from scratch."""
+    for stale in store.roll_ins(("deferred",)):
+        if stale.as_of < as_of:
+            store.mark_intent(stale.id, "cancelled")
+            store.save_decision(run_id, as_of, stale.ticker, "cancelled",
+                                f"roll_in {stale.contract.symbol} dropped: its roll_out did "
+                                "not fully fill; the position is re-evaluated",
+                                {"intent_id": stale.id, "position_id": stale.position_id})
     positions = store.open_positions()
     if not positions:
         return []
@@ -240,14 +260,14 @@ def manage_positions(as_of: date, provider: DataProvider, store: Store, settings
     for pos in positions:
         try:
             intents += _manage_one(pos, as_of, provider, store, settings, calib, rng, account,
-                                   valuations, state, stats, flatten, run_id, kill)
+                                   valuations, state, stats, flatten, run_id, kill, positions)
         except Exception as exc:
             _error(store, run_id, as_of, pos.ticker, "position management", exc)
     return intents
 
 
 def _manage_one(pos, as_of, provider, store, settings, calib, rng, account, valuations,
-                state, stats, flatten, run_id, kill) -> list[OrderIntent]:
+                state, stats, flatten, run_id, kill, positions) -> list[OrderIntent]:
     t = pos.ticker
     spot = provider.spot(t, as_of)
     quote = provider.quote(pos.contract, as_of)
@@ -278,11 +298,20 @@ def _manage_one(pos, as_of, provider, store, settings, calib, rng, account, valu
         store.save_decision(run_id, as_of, t, "sell", dec.reason, details)
         return [sell("exit", dec.reason)]
 
+    newer = [p.id for p in positions
+             if p.ticker == t and p.id != pos.id and p.rolls > pos.rolls]
+    if newer:
+        reason = (f"{dec.reason}; roll skipped: newer rolled position(s) "
+                  f"{', '.join(map(str, newer))} in {t}; selling instead")
+        store.save_decision(run_id, as_of, t, "sell", reason, details)
+        return [sell("exit", reason)]
+
     held_days = (as_of - pos.first_entry_date).days
     pick = select_contract(
         as_of, t, pos.sector, spot, c, tv.gate.margin_of_safety, provider, store, settings,
         calib, rng, account, state, stats,
-        max_dte=settings.exits.max_hold_days - held_days, is_roll=True, kill=kill)
+        max_dte=settings.exits.max_hold_days - held_days, is_roll=True, kill=kill,
+        outgoing_position_id=pos.id)
     details["roll"] = pick.details
     if pick.quote is None and pick.blocked and kill:
         store.save_decision(run_id, as_of, t, "blocked", KILL_REASON, details)
@@ -294,9 +323,10 @@ def _manage_one(pos, as_of, provider, store, settings, calib, rng, account, valu
     new = pick.quote.contract
     reason = f"{dec.reason}; roll to {pick.qty} {new.symbol} limit {pick.limit:.2f}"
     out = sell("roll_out", reason)
-    roll_in = _save(store, OrderIntent(as_of, t, "buy", new, pick.qty, pick.limit, reason,
-                                       "roll_in", position_id=pos.id))
-    state.positions = [v for v in state.positions if v.ticker != t]
+    roll_in = OrderIntent(as_of, t, "buy", new, pick.qty, pick.limit, reason, "roll_in",
+                          position_id=pos.id, sector=pos.sector)
+    roll_in.id = store.save_intent(as_of, roll_in, status="deferred")
+    state.positions = [v for v in state.positions if v.position_id != pos.id]
     state.positions.append(PositionView(t, pos.sector, pick.cost))
     store.save_decision(run_id, as_of, t, "roll", reason, details)
     return [out, roll_in]
@@ -434,8 +464,15 @@ def apply_fills(fills: list[Fill], store: Store, as_of: date,
             continue
         if f.filled_qty < pos.qty:
             store.reduce_position_qty(pos.id, f.filled_qty)
-        else:
-            store.close_position(pos.id, as_of, f.price, it.reason)
+            continue
+        store.close_position(pos.id, as_of, f.price, it.reason)
+        if it.kind == "roll_out":  # sold in full: the new leg may go at the next session
+            rid = store.release_roll_in(pos.id, it.as_of, as_of)
+            if rid is not None:
+                store.save_decision(None, as_of, it.ticker, "roll",
+                                    f"roll_out filled in full; roll_in (intent {rid}) "
+                                    "released for the next session",
+                                    {"intent_id": rid, "position_id": pos.id})
 
 
 def _apply_buy(it: OrderIntent, f: Fill, prior_qty: int, store: Store, as_of: date,
@@ -448,8 +485,11 @@ def _apply_buy(it: OrderIntent, f: Fill, prior_qty: int, store: Store, as_of: da
             return
     old = store.get_position(it.position_id) if it.kind == "roll_in" \
         and it.position_id is not None else None
-    spot, sector = _entry_spot(provider, it.ticker, as_of)
+    if old is not None:  # a roll keeps the original entry spot (thesis-broken reference)
+        spot, sector = old.entry_spot, old.sector
+    else:
+        spot, sector = _entry_spot(provider, it.ticker, as_of)
     store.open_position(OpenPosition(
-        None, it.ticker, old.sector if old else (sector or "Unknown"), it.contract,
+        None, it.ticker, sector or "Unknown", it.contract,
         f.filled_qty, f.price, spot, as_of,
         old.first_entry_date if old else as_of, old.rolls + 1 if old else 0))

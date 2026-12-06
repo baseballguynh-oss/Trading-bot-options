@@ -590,3 +590,134 @@ def test_execute_never_sells_a_position_twice_in_one_call(provider, store, setti
     execute(AS_OF, provider, broker, store, settings, allow_orders=True)
     assert [i.id for i in broker.sent] == [first.id]
     assert _status(store, second.id) == "cancelled"
+
+
+# ---- final review C1: roll_in only after its roll_out fully filled --------------
+
+class BuysOnlyBroker:
+    """Fills every buy in full at its limit and never fills a sell (ported from the
+    final review's roll reproduction)."""
+
+    def __init__(self):
+        self.fills: list = []
+        self.submitted: list[OrderIntent] = []
+
+    def account(self):
+        return account()
+
+    def submit(self, it):
+        from valbot.orders import Fill
+        self.submitted.append(OrderIntent(**{**it.__dict__}))
+        if it.side == "buy":
+            self.fills.append(Fill(it.id, it.qty, it.limit_price))
+        return f"o{it.id}"
+
+    def poll_fills(self):
+        f, self.fills = self.fills, []
+        return f
+
+    def cancel_open(self):
+        pass
+
+
+class SellFillBroker(BuysOnlyBroker):
+    """Fills sells at `sell_ratio` of their qty (0 = never) and buys in full."""
+
+    def __init__(self, sell_ratio):
+        super().__init__()
+        self.sell_ratio = sell_ratio
+
+    def submit(self, it):
+        from valbot.orders import Fill
+        order_id = super().submit(it)
+        if it.side == "sell" and int(it.qty * self.sell_ratio) > 0:
+            self.fills.append(Fill(it.id, int(it.qty * self.sell_ratio), it.limit_price))
+        return order_id
+
+
+def _day(n):
+    from datetime import timedelta
+    return AS_OF + timedelta(days=n)
+
+
+def test_roll_repro_buys_only_broker_opens_no_extra_positions(settings):
+    """Ported reproduction: the sell of a roll never fills, the buy always would. Before
+    the fix every scan rolled the same position again and opened a new one."""
+    settings.options.mc_paths = 300
+    st = Store(":memory:")
+    pid = st.open_position(_position("CHEAP", MARCH_EXPIRY, 90.0))
+    b = BuysOnlyBroker()
+    for day in range(3):
+        d = _day(day)
+        p = FakeProvider(d, settings.backtest)
+        manage_positions(d, p, st, settings, Calibration.default(),
+                         np.random.default_rng(day), account())
+        execute(d, p, b, st, settings, allow_orders=True, intents_from=d)
+    assert [(x.id, x.qty, x.rolls) for x in st.open_positions()] == [(pid, 3, 0)]
+    assert all(i.kind != "roll_in" for i in b.submitted)
+    st.close()
+
+
+@pytest.mark.parametrize("ratio", [0.0, 0.34])  # unfilled; partial (1 of 3)
+def test_roll_in_never_submitted_unless_roll_out_fully_fills(settings, ratio):
+    st = Store(":memory:")
+    pid = st.open_position(_position("CHEAP", MARCH_EXPIRY, 90.0))
+    p0 = FakeProvider(AS_OF, settings.backtest)
+    out, rin = manage_positions(AS_OF, p0, st, settings, Calibration.default(), rng(),
+                                account())
+    assert (out.kind, rin.kind) == ("roll_out", "roll_in")
+    assert st.intent_status(rin.id) == "deferred"
+    b = SellFillBroker(ratio)
+    p1 = FakeProvider(_day(1), settings.backtest)
+    execute(_day(1), p1, b, st, settings, allow_orders=True, intents_from=AS_OF)
+    assert [i.id for i in b.submitted] == [out.id]
+    (pos,) = st.open_positions()
+    assert pos.id == pid and pos.qty == 3 - int(3 * ratio)
+    assert st.intent_status(rin.id) == "deferred"
+    # the next session executes nothing for the roll_in
+    execute(_day(2), p1, b, st, settings, allow_orders=True, intents_from=_day(1))
+    assert [i.id for i in b.submitted] == [out.id]
+    # the next scan cancels the stale roll_in and re-evaluates the position cleanly
+    intents = manage_positions(_day(1), p1, st, settings, Calibration.default(), rng(),
+                               account())
+    assert st.intent_status(rin.id) == "cancelled"
+    assert [(i.kind, i.position_id) for i in intents] == [("roll_out", pid), ("roll_in", pid)]
+    assert intents[0].qty == pos.qty
+    assert [p.id for p in st.open_positions()] == [pid]
+
+
+def test_roll_in_released_when_roll_out_fills_and_executes_next_session(settings):
+    first = date(2024, 9, 3)
+    st = Store(":memory:")
+    pid = st.open_position(_position("CHEAP", MARCH_EXPIRY, 90.0, entry_spot=77.0,
+                                     first_entry=first))
+    p0 = FakeProvider(AS_OF, settings.backtest)
+    out, rin = manage_positions(AS_OF, p0, st, settings, Calibration.default(), rng(),
+                                account())
+    b = SellFillBroker(1.0)
+    p1 = FakeProvider(_day(1), settings.backtest)
+    execute(_day(1), p1, b, st, settings, allow_orders=True, intents_from=AS_OF)
+    assert st.open_positions() == [] and [i.id for i in b.submitted] == [out.id]
+    # released for the next session, dated the fill day
+    assert st.intent_status(rin.id) == "pending"
+    assert [i.id for i in st.pending_intents(_day(1))] == [rin.id]
+    # the scan on the fill day treats the ticker as held (no second entry)
+    entries = scan(_day(1), p1, st, settings, Calibration.default(), rng(), account())
+    assert all(i.ticker != "CHEAP" for i in entries)
+    p2 = FakeProvider(_day(2), settings.backtest)
+    execute(_day(2), p2, b, st, settings, allow_orders=True, intents_from=_day(1))
+    assert [i.id for i in b.submitted] == [out.id, rin.id]
+    (pos,) = st.open_positions()
+    assert pos.contract == rin.contract and pos.rolls == 1
+    assert pos.first_entry_date == first and pos.entry_date == _day(2)
+    assert pos.entry_spot == 77.0  # minor #5: the thesis reference stays the original entry
+
+
+def test_no_roll_when_ticker_has_a_newer_rolled_position(provider, store, settings):
+    old = store.open_position(_position("CHEAP", MARCH_EXPIRY, 90.0, rolls=0))
+    store.open_position(_position("CHEAP", date(2026, 1, 16), 90.0, rolls=1))
+    intents = manage_positions(AS_OF, provider, store, settings, Calibration.default(), rng(),
+                               account())
+    mine = [i for i in intents if i.position_id == old]
+    assert [(i.side, i.kind) for i in mine] == [("sell", "exit")]
+    assert "newer rolled position" in mine[0].reason

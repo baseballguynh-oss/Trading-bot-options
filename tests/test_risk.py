@@ -25,10 +25,11 @@ def test_size_trade(risk):
 
 
 def test_max_positions(risk):
-    pos = [PositionView(f"T{i}", f"S{i}", 100) for i in range(8)]
+    pos = [PositionView(f"T{i}", f"S{i}", 100, position_id=i) for i in range(8)]
     ok, reason = check_new_trade("NEW", "X", 100, state(pos), risk)
     assert not ok and "max positions" in reason
-    ok, _ = check_new_trade("T0", "S0", 100, state(pos), risk, is_roll=True, outgoing_ticker="T0")
+    ok, _ = check_new_trade("T0", "S0", 100, state(pos), risk, is_roll=True,
+                            outgoing_position_id=0)
     assert ok
 
 
@@ -41,8 +42,9 @@ def test_sector_cap(risk):
 
 
 def test_roll_excludes_outgoing_from_sector(risk):
-    pos = [PositionView("A", "Tech", 3000), PositionView("B", "Tech", 2500)]
-    ok, _ = check_new_trade("A", "Tech", 3000, state(pos), risk, is_roll=True, outgoing_ticker="A")
+    pos = [PositionView("A", "Tech", 3000, position_id=1), PositionView("B", "Tech", 2500)]
+    ok, _ = check_new_trade("A", "Tech", 3000, state(pos), risk, is_roll=True,
+                            outgoing_position_id=1)
     assert ok
 
 
@@ -56,8 +58,8 @@ def test_daily_loss_blocks_entries(risk):
     assert not ok and "daily loss" in reason
     ok, _ = check_new_trade("A", "Tech", 100, state(equity=97_100), risk)
     assert ok
-    ok, reason = check_new_trade("A", "Tech", 100, state([PositionView("A", "Tech", 100)], equity=96_900),
-                                 risk, is_roll=True, outgoing_ticker="A")
+    ok, reason = check_new_trade("A", "Tech", 100, state([PositionView("A", "Tech", 100, position_id=1)], equity=96_900),
+                                 risk, is_roll=True, outgoing_position_id=1)
     assert not ok and "daily loss" in reason
 
 
@@ -88,3 +90,14 @@ def test_live_gate():
     seen = []
     assert_live_allowed(_live(False), lambda p: seen.append(p) or PHRASE)
     assert "real money" in seen[0].lower() and PHRASE in seen[0]
+
+
+def test_roll_excludes_only_the_outgoing_position_not_the_ticker(risk):
+    pos = [PositionView("A", "Tech", 1000, position_id=1),
+           PositionView("A", "Tech", 1000, position_id=2)]
+    ok, reason = check_new_trade("A", "Tech", 1000, state(pos), risk, is_roll=True,
+                                 outgoing_position_id=1)
+    assert not ok and "ticker" in reason
+    ok, _ = check_new_trade("A", "Tech", 1000, state(pos[:1]), risk, is_roll=True,
+                            outgoing_position_id=1)
+    assert ok

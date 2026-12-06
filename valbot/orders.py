@@ -20,6 +20,7 @@ class OrderIntent:
     kind: Literal["entry", "exit", "roll_out", "roll_in"]
     position_id: int | None = None
     id: int | None = None
+    sector: str | None = None  # for the risk re-check at execution
 
 
 @dataclass

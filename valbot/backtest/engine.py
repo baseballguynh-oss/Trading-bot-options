@@ -4,6 +4,8 @@ Each trading day D (a day SPY has a close):
   1. execute the intents decided after D-1's close, priced at D's open;
   2. mark the account to D's close and save the equity row;
   3. manage open positions and (every scan_every_n_days) scan for entries on D's close.
+A roll's buy leg (roll_in) is released only when its sell leg fills in full, so it
+executes at the session after that fill (D+1 open here, the next 09:45 live).
 On the last day no new decisions are made; every open position is sold at the close
 with exit reason "backtest_end".
 

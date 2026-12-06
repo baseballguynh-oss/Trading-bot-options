@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS intents (
     right TEXT NOT NULL, qty INTEGER NOT NULL, limit_price REAL NOT NULL,
     reason TEXT NOT NULL, position_id INTEGER,
     status TEXT NOT NULL DEFAULT 'pending', order_id TEXT,
+    sector TEXT,
     UNIQUE (as_of, ticker, side, kind)
 );
 CREATE TABLE IF NOT EXISTS fills (

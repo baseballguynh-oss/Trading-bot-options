@@ -16,8 +16,14 @@ from valbot.orders import OrderIntent
 from valbot.valuation.base import ModelResult
 
 _SCHEMA = Path(__file__).with_name("schema.sql")
+# (table, column, declaration) added after the first schema; _migrate adds them.
+_ADDED_COLUMNS = (
+    ("intents", "sector", "TEXT"),
+)
 _SUPERSEDED_TAG = ":superseded:"  # kind suffix of a row retired by save_intent(force_new)
-_STATUSES = {"pending", "submitted", "filled", "partial", "cancelled", "blocked"}
+# 'deferred': a roll_in waiting for its roll_out to fill in full (never submitted
+# while deferred; release_roll_in makes it 'pending').
+_STATUSES = {"pending", "deferred", "submitted", "filled", "partial", "cancelled", "blocked"}
 
 
 def _iso(d: date) -> str:
@@ -33,7 +39,16 @@ class Store:
         self.conn = sqlite3.connect(str(path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA.read_text())
+        self._migrate()
         self.conn.commit()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after a database was created (CREATE TABLE IF NOT
+        EXISTS leaves an existing table as it is)."""
+        for table, column, decl in _ADDED_COLUMNS:
+            have = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            if column not in have:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
     def close(self) -> None:
         self.conn.close()
@@ -123,12 +138,16 @@ class Store:
         return self._df("SELECT * FROM decisions WHERE as_of=? ORDER BY id", (_iso(as_of),))
 
     # intents / fills --------------------------------------------------
-    def save_intent(self, as_of: date, intent: OrderIntent, force_new: bool = False) -> int:
+    def save_intent(self, as_of: date, intent: OrderIntent, force_new: bool = False,
+                    status: str = "pending") -> int:
         """Insert the intent, or return the id of the same-day row with the same
         (ticker, side, kind): a rerun never duplicates. `force_new` (kill --flatten retry
         only) retires that row instead: it becomes 'cancelled' (unless it has fills) and
         its stored kind is tagged ':superseded:<id>' to free the key, so the new row gets
-        a new id and thus a new broker client_order_id. Reads strip the tag."""
+        a new id and thus a new broker client_order_id. Reads strip the tag. `status`
+        is the status of a newly inserted row ('pending' or 'deferred')."""
+        if status not in ("pending", "deferred"):
+            raise ValueError(f"a new intent is pending or deferred, not {status!r}")
         k = (_iso(as_of), intent.ticker, intent.side, intent.kind)
         row = self.conn.execute(
             "SELECT id, status FROM intents WHERE as_of=? AND ticker=? AND side=? AND kind=?", k
@@ -143,9 +162,10 @@ class Store:
         c = intent.contract
         cur = self.conn.execute(
             "INSERT INTO intents(as_of, ticker, side, kind, underlying, expiry, strike, right,"
-            " qty, limit_price, reason, position_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            " qty, limit_price, reason, position_id, status, sector)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (*k, c.underlying, _iso(c.expiry), c.strike, c.right, intent.qty,
-             intent.limit_price, intent.reason, intent.position_id))
+             intent.limit_price, intent.reason, intent.position_id, status, intent.sector))
         self.conn.commit()
         return int(cur.lastrowid)
 
@@ -157,7 +177,7 @@ class Store:
                                     r["strike"], r["right"]),
             qty=r["qty"], limit_price=r["limit_price"], reason=r["reason"],
             kind=r["kind"].split(_SUPERSEDED_TAG)[0],
-            position_id=r["position_id"], id=r["id"])
+            position_id=r["position_id"], id=r["id"], sector=r["sector"])
 
     def pending_intents(self, as_of: date) -> list[OrderIntent]:
         rows = self.conn.execute(
@@ -170,6 +190,35 @@ class Store:
         rows = self.conn.execute(
             "SELECT * FROM intents WHERE status='pending' ORDER BY as_of, id").fetchall()
         return [self._intent(r) for r in rows]
+
+    def roll_ins(self, statuses: tuple[str, ...]) -> list[OrderIntent]:
+        """roll_in intents (any day) whose status is one of `statuses`."""
+        marks = ",".join("?" * len(statuses))
+        rows = self.conn.execute(
+            f"SELECT * FROM intents WHERE kind='roll_in' AND status IN ({marks})"
+            " ORDER BY as_of, id", statuses).fetchall()
+        return [self._intent(r) for r in rows]
+
+    def release_roll_in(self, position_id: int, decided: date, as_of: date) -> int | None:
+        """The deferred roll_in decided on `decided` for `position_id` becomes a pending
+        intent dated `as_of` (executed at the next session). Returns its id, or None
+        when there is none or the move would collide with a same-day intent of the same
+        key (that roll_in is cancelled instead)."""
+        row = self.conn.execute(
+            "SELECT id FROM intents WHERE kind='roll_in' AND status='deferred'"
+            " AND position_id=? AND as_of=? ORDER BY id DESC LIMIT 1",
+            (position_id, _iso(decided))).fetchone()
+        if row is None:
+            return None
+        try:
+            self.conn.execute("UPDATE intents SET as_of=?, status='pending' WHERE id=?",
+                              (_iso(as_of), row["id"]))
+        except sqlite3.IntegrityError:
+            self.conn.execute("UPDATE intents SET status='cancelled' WHERE id=?", (row["id"],))
+            self.conn.commit()
+            return None
+        self.conn.commit()
+        return int(row["id"])
 
     def get_intent(self, intent_id: int) -> OrderIntent | None:
         """The intent with this id, whatever its status."""
