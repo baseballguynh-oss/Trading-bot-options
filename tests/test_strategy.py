@@ -857,3 +857,21 @@ def test_calibration_load_rejects_non_finite(tmp_path, text):
     p.write_text(text)
     with pytest.raises(CalibrationError):
         Calibration.load(p)
+
+
+def test_stale_released_roll_in_does_not_hold_the_ticker_forever(provider, store, settings):
+    old = date(2025, 2, 20)
+    stale = OrderIntent(old, "CHEAP", "buy", OptionContract("CHEAP", date(2026, 1, 16), 90.0),
+                        1, 5.0, "roll", "roll_in", position_id=99, sector="Industrials")
+    store.save_intent(old, stale)  # released, but its session passed: never executed
+    intents = scan(AS_OF, provider, store, settings, Calibration.default(), rng(), account())
+    assert [(i.ticker, i.kind) for i in intents] == [("CHEAP", "entry")]
+
+
+
+def test_roll_in_released_today_holds_the_ticker(provider, store, settings):
+    rin = OrderIntent(AS_OF, "CHEAP", "buy", OptionContract("CHEAP", date(2026, 1, 16), 90.0),
+                      1, 5.0, "roll", "roll_in", position_id=99, sector="Industrials")
+    store.save_intent(AS_OF, rin)
+    assert scan(AS_OF, provider, store, settings, Calibration.default(), rng(),
+                account()) == []

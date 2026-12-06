@@ -188,9 +188,12 @@ def scan(as_of: date, provider: DataProvider, store: Store, settings: Settings,
     positions = store.open_positions()
     held = {p.ticker for p in positions}
     state = _portfolio(positions, account)
-    # A roll in flight (roll_in deferred or released, not yet bought) holds its ticker:
-    # its old position may already be sold, but the new leg is still to come.
+    # A roll in flight (roll_in released today, to be bought at the next session)
+    # holds its ticker: its old position is sold, but the new leg is still to come.
+    # An older pending roll_in is past its session and will never execute.
     for r in store.roll_ins(("pending", "deferred")):
+        if r.as_of != as_of:
+            continue
         if r.ticker not in held:
             state.positions.append(PositionView(r.ticker, r.sector or "Unknown",
                                                 r.limit_price * r.qty * CONTRACT_MULTIPLIER))
