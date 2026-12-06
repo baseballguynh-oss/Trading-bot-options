@@ -19,7 +19,13 @@ _SCHEMA = Path(__file__).with_name("schema.sql")
 # (table, column, declaration) added after the first schema; _migrate adds them.
 _ADDED_COLUMNS = (
     ("intents", "sector", "TEXT"),
+    # rows from before the column existed were paper (live had never run)
+    ("intents", "mode", "TEXT NOT NULL DEFAULT 'paper'"),
+    ("positions", "mode", "TEXT NOT NULL DEFAULT 'paper'"),
 )
+# intent statuses that may still lead to an order (a 'submitted' order is cancelled
+# at the end of its day, so it does not count)
+_UNSENT = ("pending", "deferred")
 _SUPERSEDED_TAG = ":superseded:"  # kind suffix of a row retired by save_intent(force_new)
 # 'deferred': a roll_in waiting for its roll_out to fill in full (never submitted
 # while deferred; release_roll_in makes it 'pending').
@@ -35,7 +41,9 @@ def _res(r: ModelResult) -> dict:
 
 
 class Store:
-    def __init__(self, path: Path | str):
+    def __init__(self, path: Path | str, mode: str = "paper"):
+        """`mode` (trading.mode) is written on every new intent and position."""
+        self.mode = mode
         self.conn = sqlite3.connect(str(path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA.read_text())
@@ -162,10 +170,11 @@ class Store:
         c = intent.contract
         cur = self.conn.execute(
             "INSERT INTO intents(as_of, ticker, side, kind, underlying, expiry, strike, right,"
-            " qty, limit_price, reason, position_id, status, sector)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " qty, limit_price, reason, position_id, status, sector, mode)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (*k, c.underlying, _iso(c.expiry), c.strike, c.right, intent.qty,
-             intent.limit_price, intent.reason, intent.position_id, status, intent.sector))
+             intent.limit_price, intent.reason, intent.position_id, status, intent.sector,
+             self.mode))
         self.conn.commit()
         return int(cur.lastrowid)
 
@@ -259,13 +268,27 @@ class Store:
         c = pos.contract
         cur = self.conn.execute(
             "INSERT INTO positions(ticker, sector, underlying, expiry, strike, right, symbol,"
-            " qty, entry_premium, entry_spot, entry_date, first_entry_date, rolls)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " qty, entry_premium, entry_spot, entry_date, first_entry_date, rolls, mode)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (pos.ticker, pos.sector, c.underlying, _iso(c.expiry), c.strike, c.right, c.symbol,
              pos.qty, pos.entry_premium, pos.entry_spot, _iso(pos.entry_date),
-             _iso(pos.first_entry_date), pos.rolls))
+             _iso(pos.first_entry_date), pos.rolls, self.mode))
         self.conn.commit()
         return int(cur.lastrowid)
+
+    def mode_conflicts(self, mode: str) -> list[str]:
+        """Open positions and unsent (pending/deferred) intents recorded under a trading
+        mode other than `mode`, one description each; empty when there are none."""
+        out = [f"open {r['mode']} position {r['id']} ({r['symbol']} x{r['qty']})"
+               for r in self.conn.execute(
+                   "SELECT id, symbol, qty, mode FROM positions WHERE status='open'"
+                   " AND mode<>? ORDER BY id", (mode,))]
+        marks = ",".join("?" * len(_UNSENT))
+        out += [f"{r['status']} {r['mode']} intent {r['id']} ({r['side']} {r['ticker']})"
+                for r in self.conn.execute(
+                    f"SELECT id, side, ticker, status, mode FROM intents WHERE status IN"
+                    f" ({marks}) AND mode<>? ORDER BY id", (*_UNSENT, mode))]
+        return out
 
     def close_position(self, position_id: int, as_of: date, exit_price: float,
                        reason: str) -> None:

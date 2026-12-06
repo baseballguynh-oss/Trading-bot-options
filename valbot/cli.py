@@ -1,6 +1,6 @@
 """Command-line interface (spec §14): scan, trade, run, backtest, report, status, kill,
 unkill. `main` returns the exit code: 0 ok, 1 error, 2 blocked (backtest gate, live
-gate refused, or --force in live mode).
+gate refused, --force in live mode, or a database holding another mode's positions).
 
 Safety rules enforced here:
 - Alpaca is only reached through AlpacaBroker (make_broker), whose gated client is
@@ -72,6 +72,11 @@ class CliError(Exception):
     """A user-facing setup problem (exit code 1)."""
 
 
+class ModeMismatch(Exception):
+    """The database holds open positions or unsent intents of another trading mode
+    (exit code 2)."""
+
+
 # ---- building blocks (module-level so tests can substitute them) -------------------
 
 def today(settings: Settings) -> date:
@@ -86,11 +91,27 @@ def _ask(text: str) -> str:
 def open_store(settings: Settings) -> Store:
     db = Path(settings.paths.db)
     db.parent.mkdir(parents=True, exist_ok=True)
-    return Store(db)
+    return Store(db, mode=settings.trading.mode)
+
+
+def check_mode(settings: Settings, store: Store) -> None:
+    """Refuse to trade a database whose open positions or unsent intents belong to the
+    other mode (paper positions would be managed with live orders, or vice versa)."""
+    mode = settings.trading.mode
+    conflicts = store.mode_conflicts(mode)
+    if conflicts:
+        shown = "; ".join(conflicts[:5]) + (f"; ... ({len(conflicts)} in all)"
+                                            if len(conflicts) > 5 else "")
+        raise ModeMismatch(
+            f"trading.mode is {mode!r} but {settings.paths.db} holds rows of another mode: "
+            f"{shown}. Close them in that mode, or use a separate database (paths.db) "
+            "per mode.")
 
 
 def make_broker(settings: Settings, store: Store) -> AlpacaBroker:
-    """The only way the CLI reaches Alpaca. In live mode this asks for the phrase."""
+    """The only way the CLI reaches Alpaca. Refuses a database of the other mode
+    (before any client or prompt); in live mode it then asks for the phrase."""
+    check_mode(settings, store)
     return AlpacaBroker(settings, recorded_qty=store.filled_qty, input_fn=_ask)
 
 
@@ -541,7 +562,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_ERROR
     try:
         return args.func(args, settings)
-    except LiveTradingRefused as exc:
+    except (LiveTradingRefused, ModeMismatch) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return EXIT_BLOCKED
     except EOFError:

@@ -34,6 +34,7 @@ ENV = {"ALPACA_API_KEY": "k-test", "ALPACA_SECRET_KEY": "s-test", "ALPACA_PAPER"
 
 class Paths:
     def __init__(self, root: Path, mode: str = "paper"):
+        self.mode = mode
         self.data = root / "data"
         self.db = self.data / "valbot.sqlite"
         self.reports = root / "reports"
@@ -47,7 +48,7 @@ class Paths:
 
     def store(self) -> Store:
         self.data.mkdir(parents=True, exist_ok=True)
-        return Store(self.db)
+        return Store(self.db, mode=self.mode)
 
     def calibration(self, passed: bool) -> None:
         Calibration({}, {}, 1.75, passed, {"gate_reasons": ["too few trades"]}).save(self.calib)
@@ -657,3 +658,30 @@ def test_cli_reflatten_after_accepted_unfilled_order_uses_a_new_client_id(paths,
     finally:
         store.close()
     assert not position_open(paths, pid)
+
+
+# ---- trading mode stored in the database (final review I4) -----------------------
+
+@pytest.mark.parametrize("command", [["trade"], ["scan"], ["kill"], ["run"]])
+def test_cli_refuses_when_stored_mode_differs(tmp_path, env, client, fake, monkeypatch,
+                                              capsys, command):
+    paper = Paths(tmp_path)
+    seed_position(paper, "CHEAP")  # an open PAPER position
+    monkeypatch.setenv("ALPACA_PAPER", "false")
+    live = Paths(tmp_path, mode="live")
+    live.calibration(passed=True)
+    monkeypatch.setattr(cli, "build_scheduler", mock.Mock())
+    assert run(live, *command) == 2
+    out = output(capsys)
+    assert "paper" in out and "live" in out and "mode" in out
+    client.cls.assert_not_called()  # refused before any client (and before the phrase)
+    client.inst.submit_order.assert_not_called()
+
+
+def test_cli_mode_check_counts_pending_intents(tmp_path, env, client, fake, capsys):
+    live = Paths(tmp_path, mode="live")
+    seed_intent(live)  # a pending LIVE intent
+    paper = Paths(tmp_path)
+    assert run(paper, "trade", "--force") == 2
+    assert "live" in output(capsys)
+    client.inst.submit_order.assert_not_called()

@@ -195,3 +195,55 @@ def test_save_intent_force_new_supersedes_same_key_row():
     third = s.save_intent(d, it, force_new=True)  # a second retry also works
     assert third not in (old, new) and s.intent_status(new) == "cancelled"
     s.close()
+
+
+# ---- final review I4: trading mode stored on intents and positions --------------
+
+def _mode(store, table, row_id):
+    return store.conn.execute(f"SELECT mode FROM {table} WHERE id=?", (row_id,)).fetchone()[0]
+
+
+def test_mode_recorded_on_intents_and_positions():
+    s = Store(":memory:", mode="live")
+    iid = s.save_intent(D, _intent())
+    pid = s.open_position(_pos())
+    assert _mode(s, "intents", iid) == "live" and _mode(s, "positions", pid) == "live"
+    s.close()
+
+
+def test_old_database_is_migrated(tmp_path):
+    """A database made before the mode/sector columns existed gets them; its rows are
+    taken as paper (the only mode ever traded before)."""
+    import sqlite3
+    from pathlib import Path
+    db = tmp_path / "old.sqlite"
+    conn = sqlite3.connect(db)
+    conn.executescript((Path(__file__).parent / "fixtures" / "schema_v1.sql").read_text())
+    conn.execute("INSERT INTO intents(as_of, ticker, side, kind, underlying, expiry, strike,"
+                 " right, qty, limit_price, reason) VALUES ('2026-12-04','ACME','buy','entry',"
+                 "'ACME','2028-01-21',100,'C',2,5.5,'old')")
+    conn.execute("INSERT INTO positions(ticker, sector, underlying, expiry, strike, right,"
+                 " symbol, qty, entry_premium, entry_spot, entry_date, first_entry_date, rolls)"
+                 " VALUES ('ACME','Tech','ACME','2028-01-21',100,'C','X',2,5,90,"
+                 "'2026-12-04','2026-12-04',0)")
+    conn.commit()
+    conn.close()
+    s = Store(db, mode="paper")
+    assert _mode(s, "intents", 1) == "paper" and _mode(s, "positions", 1) == "paper"
+    assert s.get_intent(1).sector is None
+    assert s.mode_conflicts("live") and not s.mode_conflicts("paper")
+    s.close()
+    Store(db).close()  # migrating twice is a no-op
+
+
+def test_mode_conflicts_counts_open_positions_and_unsent_intents():
+    s = Store(":memory:", mode="paper")
+    assert s.mode_conflicts("live") == []
+    pid = s.open_position(_pos())
+    iid = s.save_intent(D, _intent())
+    got = s.mode_conflicts("live")
+    assert len(got) == 2 and all("paper" in g for g in got)
+    s.close_position(pid, D, 6.0, "done")
+    s.mark_intent(iid, "cancelled")
+    assert s.mode_conflicts("live") == []
+    s.close()

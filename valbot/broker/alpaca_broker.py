@@ -12,7 +12,7 @@ import logging
 from typing import Callable
 
 from alpaca.trading.client import TradingClient
-from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
+from alpaca.trading.enums import OrderSide, PositionIntent, QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import GetOrdersRequest, LimitOrderRequest
 
 from valbot.broker.base import Account
@@ -87,6 +87,10 @@ class AlpacaBroker:
         req = LimitOrderRequest(
             symbol=intent.contract.symbol, qty=intent.qty,
             side=OrderSide.BUY if intent.side == "buy" else OrderSide.SELL,
+            # the bot only buys to open and sells to close: Alpaca rejects a sell that
+            # would open a short instead of shorting
+            position_intent=(PositionIntent.BUY_TO_OPEN if intent.side == "buy"
+                             else PositionIntent.SELL_TO_CLOSE),
             time_in_force=TimeInForce.DAY,
             limit_price=round(intent.limit_price, PRICE_DECIMALS),
             client_order_id=client_order_id(intent))

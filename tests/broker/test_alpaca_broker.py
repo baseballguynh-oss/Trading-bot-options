@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
-from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
+from alpaca.trading.enums import OrderSide, PositionIntent, QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import LimitOrderRequest
 
 from valbot.broker import alpaca_broker as ab
@@ -127,6 +127,7 @@ def test_submit_builds_limit_day_order(client_cls):
     assert req.time_in_force == TimeInForce.DAY
     assert req.limit_price == 4.10
     assert req.client_order_id == "valbot-20261204-7"
+    assert req.position_intent == PositionIntent.BUY_TO_OPEN
 
 
 def test_submit_sell_side_and_requires_intent_id(client_cls):
@@ -136,6 +137,7 @@ def test_submit_sell_side_and_requires_intent_id(client_cls):
     b.submit(intent(side="sell", limit=3.996))
     (req,), _ = client.submit_order.call_args
     assert req.side == OrderSide.SELL
+    assert req.position_intent == PositionIntent.SELL_TO_CLOSE
     assert req.limit_price == 4.0
     with pytest.raises(ValueError, match="intent.id"):
         b.submit(intent(id=None))

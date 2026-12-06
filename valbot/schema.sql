@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS intents (
     reason TEXT NOT NULL, position_id INTEGER,
     status TEXT NOT NULL DEFAULT 'pending', order_id TEXT,
     sector TEXT,
+    mode TEXT NOT NULL DEFAULT 'paper',
     UNIQUE (as_of, ticker, side, kind)
 );
 CREATE TABLE IF NOT EXISTS fills (
@@ -53,7 +54,8 @@ CREATE TABLE IF NOT EXISTS positions (
     qty INTEGER NOT NULL, entry_premium REAL NOT NULL, entry_spot REAL NOT NULL,
     entry_date TEXT NOT NULL, first_entry_date TEXT NOT NULL, rolls INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'open',
-    exit_date TEXT, exit_price REAL, return_pct REAL, pnl REAL, exit_reason TEXT
+    exit_date TEXT, exit_price REAL, return_pct REAL, pnl REAL, exit_reason TEXT,
+    mode TEXT NOT NULL DEFAULT 'paper'
 );
 CREATE TABLE IF NOT EXISTS iv_history (
     ticker TEXT NOT NULL, as_of TEXT NOT NULL, atm_iv REAL NOT NULL,
